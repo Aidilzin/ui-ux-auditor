@@ -1,0 +1,17 @@
+{
+  "name": "ui-ux-auditor-repo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone universal ui-ux-auditor Agent Skill (agentskills.io standard) with Playwright + axe-core inspection scripts.",
+  "license": "MIT",
+  "scripts": {
+    "check": "node --check skills/ui-ux-auditor/scripts/in-page-checks.js && node --check skills/ui-ux-auditor/scripts/dom-inspector.mjs",
+    "help": "node skills/ui-ux-auditor/scripts/dom-inspector.mjs --help",
+    "link-global": "bash scripts/link-global.sh"
+  },
+  "dependencies": {
+    "axe-core": "^4.10.2",
+    "playwright": "^1.52.0"
+  }
+}
