@@ -1,0 +1,65 @@
+---
+name: "Project Design System"
+mode: "Operate" # Operate | Persuade | Read | Experience
+colors:
+  surface-base: "oklch(14.5% 0.006 260)"
+  surface-elevated: "oklch(18.5% 0.008 260)"
+  surface-border: "oklch(100% 0 0 / 0.10)"
+  text-primary: "oklch(96% 0.004 260)"
+  text-secondary: "oklch(72% 0.010 260)"
+  action-primary: "oklch(62% 0.18 255)"
+  status-danger: "oklch(63% 0.22 25)"
+typography:
+  sans: "Inter, system-ui, sans-serif"
+  mono: "JetBrains Mono, ui-monospace, monospace"
+  base-size: "14px"
+  scale-ratio: 1.2
+spacing:
+  base: "4px"
+  scale: [4, 8, 12, 16, 24, 32, 48]
+radii:
+  sm: "4px"
+  md: "6px"
+  lg: "8px"
+components:
+  card:
+    background: "{colors.surface-elevated}"
+    borderColor: "{colors.surface-border}"
+    radius: "{radii.md}"
+---
+
+<!-- Replace every value above with the project's real tokens (or extract them:
+     npx dembrandt <url> --design-md --dark-mode). The values shown are placeholders. -->
+
+## Overview
+State the product's primary surface mode (`Operate`, `Persuade`, `Read`, or `Experience`) and core visual principle in 2–3 sentences.
+
+## Colors
+Define tonal distribution (60/30/10), dark/light polarity, and semantic roles. Status hues must sit ≥15° OKLCH away from `{colors.action-primary}`.
+
+## Typography
+Specify scale strategy (fixed `rem` for Operate; modular for Persuade), line-height rules (unitless), and numeric formatting (`tabular-nums`).
+
+## Layout
+Define grid columns, max prose measure (65–75ch), and proximity grouping (inter-group spacing ≥2× intra-group spacing).
+
+## Elevation & Depth
+Declare one primary elevation mechanism (e.g., borders-only + lightness ladder, or soft offset shadows—never both on the same container).
+
+## Shapes
+Specify corner radius hierarchy and concentric radius math (`R_outer = R_inner + padding + border`).
+
+## Components
+Document primary button, input, table, and overlay rules, pointing to compilable examples in `src/design-system/examples/`.
+
+## Do's and Don'ts
+- DO consume semantic CSS variables (`var(--color-text-primary)`) exclusively.
+- DO separate containers with 1px hairline borders (`{colors.surface-border}`).
+- DO NOT add box shadows, purple/cyan glows, side-stripe accent borders, or nested cards.
+- DO NOT hardcode `#hex`/`rgb()` values or arbitrary spacing outside the 4px/8px scale.
+
+## Decisions
+| Decision | Rationale | Date |
+| :--- | :--- | :--- |
+| Borders-only elevation | Information density matters more than decorative lift | YYYY-MM-DD |
+| 0ms shortcut transitions | Power users trigger command palette 100+/day | YYYY-MM-DD |

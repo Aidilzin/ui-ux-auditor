@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow fixture</title>
+<style>
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #111; background: #fff; }
+  header, main { padding: 16px; }
+  button, input, a { font: inherit; min-height: 44px; min-width: 44px; }
+  .pills, .toolbar { display: flex; gap: 12px; margin: 12px 0; }
+  ul { list-style: none; padding: 0; display: grid; gap: 12px; }
+  [role="dialog"] { position: fixed; top: 80px; left: 50%; transform: translateX(-50%); width: 320px; padding: 16px; background: #fff; border: 1px solid #111; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid #0369a1; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <header>
+    <nav aria-label="Primary"><a href="#home">Home</a> <a href="/logout">Log out</a></nav>
+  </header>
+  <main>
+    <h1>Stations</h1>
+    <label for="q">Search stations</label>
+    <input id="q" type="search" autocomplete="off">
+    <div class="toolbar">
+      <button id="alerts" type="button" aria-pressed="false">Show alerts</button>
+      <button id="compact" type="button" aria-pressed="false">Compact view</button>
+      <button id="details" type="button">Details</button>
+      <button id="del" type="button" class="danger">Delete station</button>
+    </div>
+    <div class="pills" role="group" aria-label="Severity">
+      <button type="button" class="pill danger" aria-pressed="false">Critical</button>
+      <button type="button" class="pill warning" aria-pressed="false">Warning</button>
+    </div>
+    <ul id="list">
+      <li><button type="button" class="station" data-severity="normal">Riverside</button></li>
+      <li><button type="button" class="station" data-severity="normal">Hillcrest</button></li>
+      <li><button type="button" class="station" data-severity="normal">Bayview</button></li>
+      <li><button type="button" class="station" data-severity="warning">Millbrook</button></li>
+      <li><button type="button" class="station" data-severity="danger">Lowfield</button></li>
+    </ul>
+    <p id="empty" hidden>No stations match.</p>
+  </main>
+  <div id="dlg" role="dialog" aria-modal="true" aria-label="Station details" hidden>
+    <p>Riverside: 2.1 m</p>
+    <button id="close" type="button">Close</button>
+  </div>
+  <script>
+    const q = document.getElementById('q');
+    q.addEventListener('input', () => {
+      let shown = 0;
+      for (const li of document.querySelectorAll('#list li')) {
+        const hit = li.textContent.toLowerCase().includes(q.value.toLowerCase());
+        li.hidden = !hit; shown += hit;
+      }
+      document.getElementById('empty').hidden = shown > 0;
+    });
+    const flip = (b) => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+    document.getElementById('alerts').addEventListener('click', (e) => flip(e.currentTarget));
+    document.querySelectorAll('.pill').forEach((b) => b.addEventListener('click', () => flip(b)));
+    // Silent no-op: looks like a toggle, never updates its state.
+    document.getElementById('compact').addEventListener('click', () => {});
+    const dlg = document.getElementById('dlg');
+    let opener = null;
+    const close = () => { dlg.hidden = true; opener?.focus(); };
+    document.getElementById('details').addEventListener('click', (e) => { opener = e.currentTarget; dlg.hidden = false; document.getElementById('close').focus(); });
+    document.getElementById('close').addEventListener('click', close);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !dlg.hidden) close(); });
+    document.getElementById('del').addEventListener('click', () => { document.body.dataset.deleted = 'yes'; });
+  </script>
+</body>
+</html>

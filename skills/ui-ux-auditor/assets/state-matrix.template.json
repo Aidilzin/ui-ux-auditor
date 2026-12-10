@@ -1,0 +1,14 @@
+{
+  "route": "/",
+  "surfaceMode": "Operate",
+  "states": {
+    "default": { "required": true, "status": "OPEN" },
+    "hover": { "required": true, "status": "OPEN" },
+    "focus-visible": { "required": true, "status": "OPEN" },
+    "active-pending": { "required": true, "status": "OPEN" },
+    "disabled": { "required": false, "status": "OPEN" },
+    "loading": { "required": true, "status": "OPEN" },
+    "empty": { "required": true, "status": "OPEN" },
+    "error": { "required": true, "status": "OPEN" }
+  }
+}

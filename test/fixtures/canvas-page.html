@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvas fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 16px/1.5 system-ui, sans-serif; color: #111; background: #fff; }
+  /* Full-bleed, keyboard-focusable map canvas (like MapLibre). */
+  #map { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; background: #e2e8f0; }
+  /* Floating chrome that covers ~35% of the canvas. */
+  .chrome { position: fixed; left: 0; right: 0; top: 0; height: 35vh; background: #fff; border-bottom: 1px solid #111; }
+  .chrome h1 { margin: 16px; font-size: 24px; }
+  /* A real defect: a small control placed under the chrome. */
+  #hidden-btn { position: fixed; left: 24px; top: 90px; min-width: 44px; min-height: 44px; z-index: 0; }
+  .chrome { z-index: 1; }
+  button:focus-visible { outline: 2px solid #0369a1; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <main>
+    <canvas id="map" tabindex="0" role="application" aria-label="Map" width="800" height="600"></canvas>
+    <div class="chrome"><h1>Stations</h1></div>
+    <button id="hidden-btn" type="button">Locate</button>
+  </main>
+</body>
+</html>

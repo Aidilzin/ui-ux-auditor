@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ui-ux-auditor/diagnosis.schema.json",
+  "title": ".audit/diagnosis.json (written only by scripts/score-evidence.mjs and scripts/set-status.mjs)",
+  "type": "object",
+  "required": [
+    "generatedAt",
+    "inputs",
+    "baselineScore",
+    "unifiedScore",
+    "counts",
+    "defects"
+  ],
+  "properties": {
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "sessionStartedAt": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "url": {
+      "type": "string"
+    },
+    "inputs": {
+      "type": "object",
+      "required": [
+        "probe"
+      ],
+      "properties": {
+        "probe": {
+          "type": "string"
+        },
+        "static": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "critic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "baselineScore": {
+      "type": "number"
+    },
+    "scoreDelta": {
+      "type": "number"
+    },
+    "unifiedScore": {
+      "type": "object",
+      "required": [
+        "score100",
+        "evidenceCount"
+      ],
+      "properties": {
+        "score100": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "score4": {
+          "type": "number"
+        },
+        "evidenceCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confidence": {
+          "type": "number"
+        }
+      }
+    },
+    "domainScores": {
+      "type": "object"
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "P0": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "P1": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "P2": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "P3": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "openP0": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "openP1": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "openP2": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deferred": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "defects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "severity",
+          "location",
+          "status",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "location": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "OPEN",
+              "VERIFIED",
+              "DEFERRED",
+              "FAIL"
+            ]
+          },
+          "source": {
+            "enum": [
+              "probe",
+              "static",
+              "critic"
+            ]
+          },
+          "viewports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "revert": {
+            "type": "boolean"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Static findings: every flagged line in this file for this rule"
+          },
+          "weight": {
+            "type": "number",
+            "description": "Signed evidence weight. Penalizes the score only while status is OPEN/FAIL (VERIFIED/DEFERRED contribute 0)."
+          },
+          "samples": {
+            "type": "array",
+            "maxItems": 5,
+            "description": "Up to 5 actionable probe samples ({ selector, text, width, height, ... }) carried from probe.json",
+            "items": {
+              "type": "object",
+              "properties": {
+                "selector": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "width": {
+                  "type": "number"
+                },
+                "height": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "DEFERRED"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "rationale"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "VERIFIED"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "source": {
+                  "const": "critic"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "positiveEvidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "weight": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      },
+      "description": "Non-defect evidence kept for re-scoring by set-status.mjs"
+    },
+    "rejectedCitations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "location",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "Critic items dropped because their file:line citation does not exist"
+    }
+  }
+}

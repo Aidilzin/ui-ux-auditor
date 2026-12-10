@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ui-ux-auditor/critic-evidence.schema.json",
+  "title": ".audit/artifacts/latest/critic-evidence.json (written by the Phase 1 critic / ui-auditor)",
+  "type": "object",
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "domain", "weight", "location", "detail"],
+        "properties": {
+          "id": { "type": "string", "description": "Catalog ID from references/01-diagnose-rubric.md, e.g. VH-01, MC-02" },
+          "domain": { "enum": ["IA", "VH", "SNR", "PD", "MC", "CL", "UX"] },
+          "weight": { "type": "integer", "minimum": -5, "maximum": 5, "description": "Signed catalog weight; negative = defect" },
+          "severity": { "enum": ["P0", "P1", "P2", "P3"], "description": "Optional override; otherwise derived from weight (≤-5 P0, ≤-3 P1, <0 P2)" },
+          "location": { "type": "string", "description": "file:line or CSS selector — required citation" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,105 +1,60 @@
-# `ui-ux-auditor` — Universal Agent Skill (`agentskills.io`)
+# ui-ux-auditor
 
-A standalone, vendor-neutral Agent Skill for evidence-backed, multi-device UI/UX, responsive layout, interactive user-flow, and WCAG 2.2 AA accessibility audits. Built cleanly from first principles to conform to the [agentskills.io](https://agentskills.io) standard so it works identically across **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Cursor**, and any `agentskills.io`-compatible coding agent.
+An agent skill that audits and refactors web UIs to top-tier product standards instead of generic "AI slop".
+- Deterministic Playwright/CDP probes and a static anti-slop scan measure geometry, contrast and states.
+- The agent judges information architecture, hierarchy and copy against an evidence catalog.
+- A fresh read-only critic verifies the result.
+- Gates are mechanical where the host supports hooks, and instruction-based elsewhere.
 
-## Repository Layout
+Works with Claude Code, Antigravity, and any Agent Skills–compatible host (Node 18+).
 
-```text
-ui-ux-auditor/
-├── README.md                               # Human docs, install/symlink commands, usage examples
-├── .gitignore                              # Ignores node_modules/, .audit-artifacts/
-├── package.json                            # Repo-root Playwright + axe-core runtime deps
-├── scripts/
-│   └── link-global.sh                      # Safe multi-agent symlink installer
-└── skills/
-    └── ui-ux-auditor/
-        ├── SKILL.md                        # < 250 lines, standard agentskills.io frontmatter only
-        ├── references/
-        │   ├── browser-safety.md           # LOCAL vs NON-LOCAL consent, read-back, anti-injection
-        │   ├── story-flow-protocol.md      # Equivalence-class discovery & 3-6 story flow planner
-        │   └── audit-rubric.md             # Visual craft, mobile guardrails, a11y, P0-P3 report
-        └── scripts/
-            ├── in-page-checks.js           # Pure, dependency-free browser JS auditor (CSP-safe)
-            └── dom-inspector.mjs           # Standalone Node/Playwright multi-device CLI runner
+**Versions**
+- **v2 (this branch)** is the evidence-catalog architecture, developed as `ui-ux-audit-fix` 0.1.0–0.2.0 and renamed here for 2.0.0. It includes the best of v1: target safety, the destructive-control blocklist, mobile CSS guardrails, story flows with read-back and a coverage matrix.
+- **v1** is the original DOM-inspector / story-flow auditor, kept at tag `v1.0.0` (`git checkout v1.0.0`).
+
+See `CHANGELOG.md` for what was harvested from v1.
+
+## Layout
+```
+skills/ui-ux-auditor/     ← the packable skill (copy this folder)
+  SKILL.md                   workflow + invariants (Phase 0–5)
+  references/                phase rubrics, loaded one at a time
+  scripts/                   preflight, probe-matrix, static-slop-scan, score-evidence, set-status, smoke-spec, visual-triage, gate-check
+  assets/                    DESIGN.md template, state matrix, JSON schemas
+  adapters/                  claude-code (hooks + subagents), antigravity, generic
+test/                        unit + integration tests, fixture pages
+docs/SOURCE.md               design origin and rationale
+CHANGELOG.md / TODO.md       fixes vs the original design; roadmap
 ```
 
-## Prerequisites
-
-- **Node.js 18+** (Node 22 LTS recommended)
-- **Playwright + `axe-core`** (installed at repo root via `npm install`, or available in the target project / global `node_modules`)
-- Fallback drivers if Playwright is unavailable: global `playwright-cli` or any connected Browser MCP / browser extension evaluating `skills/ui-ux-auditor/scripts/in-page-checks.js`
-
+## Develop
 ```bash
-npm install
-npx playwright install chromium
-# Optional: install WebKit for Safari CSS verification (--engine webkit)
-npx playwright install webkit
+npm run setup               # installs playwright, axe and @blazediff/core in the skill folder, plus Chromium
+npm test                    # unit tests (no browser except the fixture server)
+npm run test:integration    # real Chromium against test/fixtures/*.html
+npm run test:all
 ```
 
-## Install / Symlink Globally
-
-Use the included idempotent helper to symlink `skills/ui-ux-auditor` into `~/.agents/skills`, `~/.gemini/config/skills` (Antigravity CLI + App), and `~/.claude/skills` (Claude Code):
-
+## Install into a host
+**Global install (Claude Code and Antigravity), from this repo:**
 ```bash
-bash scripts/link-global.sh
-bash scripts/link-global.sh --check
+npm run install:global            # or: npm run install:global -- --dry-run
 ```
+This command:
+- Mirrors `skills/ui-ux-auditor/` into `~/.claude/skills/` and `~/.gemini/config/skills/`. Files deleted from the source are deleted from the copies.
+- Copies both subagents into `~/.claude/agents/`.
+- Runs `npm ci` only when a copy's `node_modules` is missing or its `package-lock.json` changed.
 
-To remove the global symlinks later:
+It installs real copies, never junctions: neither harness discovers linked skills on Windows. Re-run it after each release.
 
-```bash
-bash scripts/link-global.sh --uninstall
-```
+If you used the pre-rename `ui-ux-audit-fix` skill, delete `~/.claude/skills/ui-ux-audit-fix/` and `~/.gemini/config/skills/ui-ux-audit-fix/`, so the two copies do not compete for the same triggers.
 
-Manual symlink for other `agentskills.io`-compatible agents (e.g., Cursor or Codex):
+**Per-project install:** see `skills/ui-ux-auditor/adapters/<host>/INSTALL.md`. Short version for Claude Code:
+1. Copy `skills/ui-ux-auditor` → `<project>/.claude/skills/ui-ux-auditor`.
+2. Run `npm install && npx playwright install chromium` inside it.
+3. Optionally copy the agents and merge `settings.hooks.json`.
 
-```bash
-ln -s "$(pwd)/skills/ui-ux-auditor" /path/to/your-agent/skills/ui-ux-auditor
-```
+## Session model
+`preflight.mjs <url>` starts an audit session (`.audit/session.json`, expires after 12h). Hooks and gates do nothing outside a session.
 
-## CLI Usage (`dom-inspector.mjs`)
-
-`dom-inspector.mjs` resolves `playwright` and `axe-core` through `fs.realpathSync()` so it works even when invoked via a global symlink from inside another repository.
-
-```bash
-# Show all CLI flags
-node skills/ui-ux-auditor/scripts/dom-inspector.mjs --help
-
-# Phase 1: Fast interactive inventory & equivalence classes
-node skills/ui-ux-auditor/scripts/dom-inspector.mjs \
-  --url http://localhost:5173 \
-  --mode inventory
-
-# Phase 2–3: Full 6-viewport audit (incl. 667x375 mobile landscape) + axe-core + JPEGs
-node skills/ui-ux-auditor/scripts/dom-inspector.mjs \
-  --url http://localhost:5173 \
-  --mode audit \
-  --out .audit-artifacts/latest
-
-# Optional: Run a story-flow JSON across viewports with read-back verification
-node skills/ui-ux-auditor/scripts/dom-inspector.mjs \
-  --url http://localhost:5173 \
-  --mode audit \
-  --flow flow.json
-
-# Optional: Run a WebKit pass to catch Safari CSS quirks
-node skills/ui-ux-auditor/scripts/dom-inspector.mjs \
-  --url http://localhost:5173 \
-  --engine webkit
-```
-
-## Example: Auditing `~/projects/flood-monitor`
-
-1. Start the local dev server in `~/projects/flood-monitor`:
-   ```bash
-   cd ~/projects/flood-monitor
-   npm run dev
-   ```
-2. In Antigravity CLI (`agy`), Claude Code, Codex, or Cursor opened in `~/projects/flood-monitor`, invoke the skill:
-   > `/ui-ux-auditor Audit http://localhost:5173 across mobile, landscape, tablet, and desktop. Test both Light/Dark themes and English/BM language toggles, map/drawer interactions, and produce .audit-artifacts/<timestamp>/REPORT.md (audit-only).`
-
-3. Review `.audit-artifacts/<timestamp>/REPORT.md` and the saved compressed JPEGs in `.audit-artifacts/<timestamp>/screenshots/`. The skill stays strictly **audit-only** until you explicitly ask it to apply fixes.
-
-## License
-
-MIT
+`preflight.mjs --end` refuses to close while P0/P1 defects or required UI states are open. `--end --force` is for crash recovery.

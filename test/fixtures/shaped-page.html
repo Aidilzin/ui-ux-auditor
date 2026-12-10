@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shaped API</title>
+<style>body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; color: #111; background: #fff; }</style></head>
+<body>
+  <main>
+    <h1>Stations</h1>
+    <p id="geo" role="status"></p>
+    <ul id="list"></ul>
+  </main>
+  <script>
+    // Object-shaped APIs: a bare [] stub would crash on .features.length / .items.map / .meta.total,
+    // but genuinely empty data ({ features: [] }, { items: [] }) is handled fine.
+    fetch('/api/geo').then((r) => r.json()).then((g) => {
+      document.getElementById('geo').textContent = g.features.length ? g.features.length + ' stations' : 'No stations reporting';
+    }).catch((err) => setTimeout(() => { throw err; }));
+    fetch('/api/list').then((r) => r.json()).then((d) => {
+      document.getElementById('list').replaceChildren(...d.items.map((i) => Object.assign(document.createElement('li'), { textContent: i.name })));
+      document.title = 'Stations (' + d.meta.total + ')';
+    }).catch((err) => setTimeout(() => { throw err; }));
+  </script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Good fixture</title>
+<style>
+  :root { --ink: #111111; --paper: #ffffff; --accent: #0b57d0; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: var(--paper); color: var(--ink); line-height: 1.6; }
+  main { max-width: 65ch; padding: 24px 16px; }
+  /* Transitions on hover/focus properties: the pseudo-state probe must still see the change. */
+  button { min-height: 44px; min-width: 44px; padding: 0 16px; font-size: 16px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); border-radius: 6px; transition: background-color .2s ease, box-shadow .2s ease; }
+  button:hover { background: #f2f2f2; }
+  button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent); }
+  /* Segmented control: the active label's dark background is a SIBLING layer (pointer-events: none). */
+  .seg { position: relative; display: inline-flex; padding: 2px; margin-top: 16px; border: 1px solid var(--ink); border-radius: 8px; }
+  .seg-thumb { position: absolute; top: 2px; bottom: 2px; left: 2px; width: 72px; background: var(--ink); border-radius: 6px; pointer-events: none; }
+  .seg-btn { position: relative; z-index: 1; width: 72px; border: 0; background: transparent; padding: 0; }
+  .seg-btn:hover { background: transparent; text-decoration: underline; }
+  .seg-btn[aria-pressed="true"] { color: var(--paper); }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Projects</h1>
+    <p>Create a project to start tracking issues.</p>
+    <button type="button">Create project</button>
+    <div class="seg" role="group" aria-label="Region">
+      <span class="seg-thumb" aria-hidden="true"></span>
+      <button type="button" class="seg-btn" aria-pressed="true">All</button>
+      <button type="button" class="seg-btn" aria-pressed="false">North</button>
+    </div>
+  </main>
+</body>
+</html>

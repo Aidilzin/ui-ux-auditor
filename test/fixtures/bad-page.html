@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bad fixture</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #ffffff; color: #111111; }
+  .wide { width: 400px; height: 20px; background: #eeeeee; }
+  .faint { color: #bbbbbb; }
+  .row { display: flex; align-items: flex-start; gap: 8px; padding: 8px; }
+  .row > .nudge { margin-top: 3px; }
+  .ghost { outline: none; border: 0; background: transparent; font-size: 12px; padding: 0; }
+  .ghost:focus { outline: none; }
+</style>
+</head>
+<body>
+  <h1>Dashboard</h1>
+  <h1>Second headline</h1>
+  <div class="wide">Fixed-width strip</div>
+  <p class="faint">Low contrast helper text that nobody can read.</p>
+  <div class="row"><span>Label</span><span class="nudge">Nudged value</span><span>Other</span></div>
+  <button class="ghost" id="tiny">x</button>
+  <input id="filter" aria-label="Filter items" style="font-size:12px">
+  <p id="essay">This paragraph is deliberately long and unconstrained so that on a wide desktop viewport its measure runs far past eighty-five characters per line, which hurts reading.</p>
+  <ul id="list"></ul>
+  <script>
+    fetch('/api/items').then(r => { if (!r.ok) throw new Error('boom'); return r.json(); })
+      .then(items => { document.getElementById('list').innerHTML = items.map(i => '<li>' + i.name + '</li>').join(''); })
+      .catch(err => { setTimeout(() => { throw err; }); });
+  </script>
+</body>
+</html>

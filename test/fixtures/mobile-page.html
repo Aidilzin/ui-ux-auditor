@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mobile guardrails fixture</title>
+<style>
+  :root { --safe-b: env(safe-area-inset-bottom); }
+  /* VH-07: dark surface, no color-scheme declared. */
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #0f172a; color: #e2e8f0; }
+  #map { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; background: #0f172a; }
+  /* MOB-SAFEAREA: top bar lacks the inset; the dock gets it through a custom property (must pass). */
+  #top { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #1e293b; z-index: 10; }
+  #top h1 { margin: 0; padding: 12px 16px; font-size: 20px; }
+  #dock { position: fixed; bottom: 0; left: 0; right: 0; height: 64px; padding-bottom: var(--safe-b); background: #1e293b; z-index: 10; }
+  /* LAY-COLLIDE: toast overlaps the dock. */
+  #toast { position: fixed; left: 16px; bottom: 40px; width: 200px; height: 48px; background: #334155; z-index: 20; }
+  /* A dialog over the header is intended stacking (no LAY-COLLIDE); its inner scroller has no
+     overscroll-behavior (MOB-OVERSCROLL). */
+  #sheet { position: fixed; top: 80px; left: 20px; width: 300px; height: 260px; background: #1e293b; z-index: 30; }
+  #sheet .scroll { max-height: 200px; overflow-y: auto; }
+  #sheet .tall { height: 600px; }
+  main { position: relative; z-index: 1; padding: 340px 16px 120px; }
+  #clipme { width: 80px; overflow: hidden; white-space: nowrap; }
+  #ell { width: 80px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  #eyebrow { font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
+  #acro { font-size: 9px; }
+  .pair { display: flex; gap: 4px; }
+  .pair button, .solo button { width: 44px; height: 44px; }
+  .solo { margin-top: 40px; }
+  .tiny button { width: 16px; height: 16px; padding: 0; border: 0; background: #64748b; }
+  #lone-wrap { margin: 48px 0; }
+  .duo { display: flex; gap: 2px; }
+  /* MOB-HOVERONLY: card actions only on hover. The menu also opens on focus-within (must pass). */
+  .card .actions { display: none; }
+  .card:hover .actions { display: flex; }
+  .menu .sub { display: none; }
+  .menu:hover .sub, .menu:focus-within .sub { display: block; }
+  button:focus-visible, a:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <canvas id="map" aria-hidden="true"></canvas>
+  <header id="top"><h1>Fleet</h1></header>
+  <div id="sheet" role="dialog" aria-modal="true" aria-label="Filters">
+    <div class="scroll"><div class="tall">Filter options</div></div>
+  </div>
+  <main>
+    <div id="clipme">Long unbroken label text that cannot fit</div>
+    <div id="ell">Long label that ends with an ellipsis</div>
+    <span class="sr-only" id="sr">Screen reader only description text</span>
+    <p><span id="eyebrow">Status label</span> <span id="acro">API</span></p>
+    <div class="pair"><button id="pa" aria-label="Zoom in">+</button><button id="pb" aria-label="Zoom out">-</button></div>
+    <div class="solo"><button id="solo" aria-label="Locate">L</button></div>
+    <div class="tiny" id="lone-wrap"><button id="lone" aria-label="Info"></button></div>
+    <div class="tiny duo"><button id="duo-a" aria-label="Previous"></button><button id="duo-b" aria-label="Next"></button></div>
+    <div class="card"><p>Station 4</p><div class="actions"><button>Edit</button></div></div>
+    <div class="menu"><button>More</button><div class="sub"><a href="#a">Export</a></div></div>
+  </main>
+  <div id="toast" role="status">Saved</div>
+  <footer id="dock"><nav aria-label="Primary"><a href="#home">Home</a></nav></footer>
+  <script>console.error('fetch failed https://api.example.com/v1/data?api_key=sk_live_ABC123&page=2');</script>
+</body>
+</html>
