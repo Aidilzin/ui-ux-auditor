@@ -3,9 +3,9 @@
 Use this rubric strictly in read-only mode. Never invent 0–4 integer scores in prose. Emit **only** verified catalog IDs with `file:line` or CSS selector citations into `.audit/artifacts/latest/critic-evidence.json` (shape: `assets/critic-evidence.schema.json`), then run `scripts/score-evidence.mjs`.
 
 ## 1. Severity & Drift Classification
-- **P0 (Blocker):** Broken controls, uncaught console errors, WCAG 2.2 AA contrast fail, focus trap/obscuration, missing visible focus indicator, 320px horizontal overflow, unguarded destructive action, silent form failure.
-- **P1 (High):** APCA dark-mode contrast fail, missing mandatory state (loading/empty/error), competing primary CTAs, nested cards, hardcoded literals bypassing tokens, generic CTAs ("Submit").
-- **P2 (Polish):** Heading proximity inversion, >80ch prose measure, AI lexicon clichés, minor alignment drift.
+- **P0 (Blocker):** Broken controls, uncaught console errors, WCAG 2.2 AA contrast fail, focus trap, focused element entirely hidden (WCAG 2.4.11 AA), missing visible focus indicator, 320px horizontal overflow, unguarded destructive action, silent form failure.
+- **P1 (High):** Missing mandatory state (loading/empty/error), competing primary CTAs, nested cards, hardcoded literals bypassing tokens, generic CTAs ("Submit"), interaction stalls > 300ms, jargon or keyless colour codes for a `general-public` audience.
+- **P2 (Polish):** APCA-only contrast shortfall (WCAG AA passes), focused element partially covered (WCAG 2.4.12 AAA), heading proximity inversion, >80ch prose measure, AI lexicon clichés, minor alignment drift, layout shift/wrap after a toggle or locale switch.
 - **P3 (Taste Warning):** Subjective aesthetic suggestions (never block closure).
 
 Classify every design-system inconsistency before proposing a fix:
@@ -57,6 +57,21 @@ Classify every design-system inconsistency before proposing a fix:
 - `CL-02` Zero memory bridges (decision context co-located beside the action) (`+2` | `-3`)
 - `CL-04` 0ms on 100+/day shortcuts; ≤250ms UI transitions; structural skeletons over spinners (`+2` | `-2`)
 
+### Comprehension (`CX`): Zero-Context Novice pass
+Look at the resting captures **and every `checkpoints/*.png`** (open popovers, sheets, drawers, alternate locales) as someone who has never used this product and has no domain training. Use the session audience (`.audit/session.json` `audience`, set by `preflight.mjs --audience`). Ask on each screen: what is this, why should I care, what happens if I touch it, and who says so?
+
+| ID | Defect | `general-public` | `prosumer` | `technical-specialist` |
+| :--- | :--- | :--- | :--- | :--- |
+| `CX-JARGON` | Unexplained acronyms or technical labels ("QPF", "AEP 1%", "stage"), or tautological helper text that restates the label instead of saying *why* it matters ("Flood layer: shows flood layer") | P1 | P2 | P3 |
+| `CX-LEGEND` | Colour-coded overlays, scales or cryptic single-letter status badges with no inline key or text equivalent | P1 | P2 | P2 |
+| `CX-SILENT-TOGGLE` | Turning a layer or filter on changes nothing visible and shows no empty/status feedback ("No reports in this area"), so it looks broken | P2 | P2 | P2 |
+| `CX-ATTRIBUTION` | Crowdsourced or external data (reports, alerts, forecasts) shown without saying who or what produced it, or when | P2 | P2 | P2 |
+| `CX-OVERLAY-LEGIBILITY` | Semi-transparent overlays or graphics hide the labels, roads or text under them | P2 | P2 | P2 |
+
+- Cite a selector (or `file:line`). Add `"checkpoint": "<story>/<name>"` when the evidence is in a checkpoint capture.
+- Use any negative weight: `score-evidence.mjs` replaces the severity and weight with this table for the session audience, so do not argue severity in prose.
+- `CX-SILENT-TOGGLE` complements `FLOW-READBACK`: read-back proves the control's state flipped; CX asks whether the *user* could see that anything happened.
+
 ## 3. Deterministic Probe IDs (emitted by scripts — do not re-score by hand)
 These come from `probe-matrix.mjs` / `static-slop-scan.mjs`. Cite them; never duplicate them in `critic-evidence.json`.
 
@@ -64,8 +79,12 @@ These come from `probe-matrix.mjs` / `static-slop-scan.mjs`. Cite them; never du
 
 **Interaction findings are not visible in the captures.** `FOCUS-OBSCURED`, `STATE-FOCUS`, `STATE-CRASH` and `MC-06` are measured *during* keyboard/forced-state/mocked-API interaction, after the viewport screenshots were taken. A clean-looking `desktop.png` does not refute them. Read the probe.json evidence (`coveredBy`, `samples`), reproduce the interaction if needed, and only call one a false positive with a concrete reason; record it with `set-status.mjs --status DEFERRED --rationale`, never by omission.
 
+**Checkpoints.** `smoke-spec.mjs --run` saves `capture` steps to `.audit/artifacts/latest/checkpoints/<story>-<name>.png` (plus `-panel.png`) and runs `TYP-CLIP`, `LAY-COLLIDE` and `IA-BURIED-SIBLINGS` on that open state. Those findings list the viewport `checkpoint:<story>/<name>`.
+
+**Waivers.** Intentional exceptions belong in `.audit-ignore.json` (SKILL.md "Waivers"), never in inline ignore comments. Waived findings show as `DEFERRED` with the waiver reason. P0 is never waivable.
+
 **Valid `DEFERRED` rationales for static rules.**
-- `SLOP-RAW-COLOR` in Canvas/WebGL/MapLibre/deck.gl style specs, chart-library option objects, or SVG paint inside canvas renderers. These APIs take literal colour values and cannot resolve `var(--x)`. Name the API in the rationale, e.g. "MapLibre paint spec; tokens mirrored in styles.css". Do not add inline ignore comments to silence the rule.
+- `SLOP-RAW-COLOR` in Canvas/WebGL/MapLibre/deck.gl style specs, chart-library option objects, or SVG paint inside canvas renderers. These APIs take literal colour values and cannot resolve `var(--x)`. Name the API in the rationale, e.g. "MapLibre paint spec; tokens mirrored in styles.css". For a whole palette file, prefer a `.audit-ignore.json` waiver. Do not add inline ignore comments to silence the rule. (`#000`/`#fff` inside `mask`/`mask-image` rules are already exempt: they are alpha, not palette.)
 - `SLOP-SUPPRESSION` at P2 marks a suppression that already existed when the audit started (legacy debt). A suppression added during the session stays P0 and must be fixed, not deferred.
 
 | ID | Source | Severity | Meaning |
@@ -80,8 +99,8 @@ These come from `probe-matrix.mjs` / `static-slop-scan.mjs`. Cite them; never du
 | `MC-06` | probe | P2 | Overflow under RTL + ~35% string expansion |
 | `STATE-FOCUS` | probe | P0 | Forced `:focus-visible` produces no visible change |
 | `STATE-HOVER` | probe | P3 | Forced `:hover` produces no visible change (info only) |
-| `CONTRAST-DUAL` | probe | P0/P1 | WCAG 2.2 AA (P0) or APCA (P1) contrast failure |
-| `FOCUS-OBSCURED` | probe | P0 | Focused element >20% occluded (WCAG 2.4.11) |
+| `CONTRAST-DUAL` | probe | P0/P2 | WCAG 2.2 AA failure (P0, location `page`) or APCA-only shortfall while WCAG AA passes (P2, location `page:apca-only`) |
+| `FOCUS-OBSCURED` | probe | P0/P2 | Focused element entirely hidden, every hit-test point covered (P0, WCAG 2.4.11 AA, `focus:hidden`), or partially covered (P2, WCAG 2.4.12 AAA, `focus:partial`). Full-bleed canvases are exempt |
 | `AXE-<rule>` | probe | P0 | axe-core WCAG A/AA violation |
 | `RUNTIME-ERROR` | probe | P0 | Uncaught page exception on load |
 | `STATE-CRASH` | probe | P1 | Uncaught exception when the mocked API returns `[]` or HTTP 500 |
@@ -95,12 +114,18 @@ These come from `probe-matrix.mjs` / `static-slop-scan.mjs`. Cite them; never du
 | `MOB-OVERSCROLL` | probe | P2 | An **open** dialog or sheet overflows with no scroller, or its scroller lacks `overscroll-behavior: contain` |
 | `MOB-HOVERONLY` | probe | P2 | A `:hover` rule reveals UI with no `:focus`/`:focus-within`/`:active`/`[aria-expanded]`/`.open` twin, so it cannot be reached by touch |
 | `FLOW-READBACK` | stories | P1 | A story step's read-back failed (`smoke-spec.mjs --run`): a value, `aria-*` state, dialog visibility, focus return or URL did not change as the step expected. Usually a silent no-op. Blocks closure until a re-run passes. Action errors (a selector not found) are INCONCLUSIVE, not defects |
+| `LAY-DEADSPACE` | probe | P2 | A floating fixed/absolute bar (≥320px wide, not a full-bleed navbar) whose visible content covers < 55% of its width and leaves one empty edge ≥ 35%. `space-between` bars with content at both ends are not flagged |
+| `IA-BURIED-SIBLINGS` | probe / checkpoint | P2 | Inside an open scrollable panel, one child or uncollapsed list fills > 80% of the visible height and later sibling sections start below the fold, with no collapse control and no scroll cue (fade, sticky "more" chip, jump links). Native scrollbars do not count |
+| `LAY-SHIFT-ON-TOGGLE` | stories | P2 | Clicking a toggle/switch/checkbox inside an open popover, dialog or panel (or a plain fixed/absolute `<div>` popover) moves the panel ≥ 16px or makes it collide with fixed chrome |
+| `LAY-LOCALE-WRAP` | stories | P2 | After a step changes `<html lang>` (or is tagged `"locale": true`), a single-row toolbar/nav/dock wraps onto more rows or strands a divider at a row edge |
+| `PERF-INTERACTION` | stories | P1/P2 | Worst UI-triggered Long Animation Frame during a story: > 300ms P1, 150–300ms P2. Reports the culprit script, or "layout/paint" when no script is attributed |
 | `SLOP-*` | static | P0–P2 | Static anti-slop scanner rules |
 
 ## 4. Mode-Matched Persona Walkthrough
 Run 2–3 personas based on surface mode and log blocking friction as catalog items:
 - **Operate:** **Alex** (power user: <60s flow, shortcuts), **Sam** (keyboard-only & screen reader, 200% zoom), **Riley** (0 items, 1,000 items, long strings, mid-flow refresh).
 - **Persuade:** **Jordan** (first-timer: 5-second clarity), **Casey** (mobile thumb-zone, ≥44px targets), **Riley** (trust & edge cases).
+- **Always, any mode: Zero-Context Novice.** Someone who has never seen the product or its domain. Walk the resting page, then every checkpoint, and log `CX-*` items (§2) for the session audience.
 
 ## 5. Required Output Format
 Write `.audit/artifacts/latest/critic-evidence.json` (`{ "items": [{ "id", "domain", "weight", "location", "detail" }] }`), run `score-evidence.mjs`, and present findings strictly as:

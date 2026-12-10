@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import fs from 'node:fs/promises';
-import { exists, readJson, run, serveFixtures, tmpProject, writeJson } from './helpers.mjs';
+import { createRequire } from 'node:module';
+import { SKILL, exists, readJson, run, serveFixtures, tmpProject, writeJson } from './helpers.mjs';
 
 let srv;
 before(async () => { srv = await serveFixtures(); });
@@ -270,7 +271,9 @@ describe('canvas-page.html (full-bleed focus target)', { timeout: 300000 }, () =
     const probe = await readJson(path.join(r.dir, '.audit', 'artifacts', 'latest', 'probe.json'));
     const hits = probe.viewports.desktop.focusObscured;
     assert.ok(!hits.some((h) => h.element.startsWith('CANVAS')), JSON.stringify(hits));
-    assert.ok(hits.some((h) => h.element === 'BUTTON:hidden-btn' && h.coveredBy.startsWith('div.chrome')), JSON.stringify(hits));
+    assert.ok(hits.some((h) => h.element === 'BUTTON:hidden-btn' && h.coveredBy.startsWith('div.chrome') && h.level === 'hidden'), JSON.stringify(hits));
+    const focus = r.diag.defects.filter((d) => d.id === 'FOCUS-OBSCURED');
+    assert.ok(focus.some((d) => d.location === 'focus:hidden' && d.severity === 'P0'), JSON.stringify(focus));
   });
 });
 
@@ -291,5 +294,141 @@ describe('good-page.html', { timeout: 300000 }, () => {
     const r = await audit('good-page.html');
     const p0 = r.diag.defects.filter((d) => d.severity === 'P0');
     assert.deepEqual(p0.map((d) => `${d.id}: ${d.detail}`), []);
+  });
+});
+
+describe('panel-page.html (v2.1: accnames, checkpoints, dead space, buried siblings, shift, locale wrap, perf, unmounted trigger, clock)', { timeout: 500000 }, () => {
+  let r, inv, smoke, runJson, diag;
+  const P = '/panel-page.html';
+  const STORIES = { stories: [
+    { id: 'S1', title: 'Layers popover', steps: [{ goto: P }, { toggle: { role: 'button', name: 'Layers' }, attr: 'aria-expanded' },
+      { capture: 'layers-open', panel: { css: '#layers' } }, { toggle: { role: 'switch', name: 'Rivers' }, attr: 'aria-checked' }, { toggle: { role: 'switch', name: 'Labels' }, attr: 'aria-checked' }] },
+    { id: 'S2', title: 'Spanish (sets lang)', steps: [{ goto: P }, { click: { role: 'button', name: 'Español' } }] },
+    { id: 'S3', title: 'German, tagged locale', steps: [{ goto: P }, { click: { role: 'button', name: 'Deutsch' }, locale: true }] },
+    { id: 'S4', title: 'German, untagged', steps: [{ goto: P }, { click: { role: 'button', name: 'Deutsch' } }] },
+    { id: 'S5', title: 'Slow recalculation', steps: [{ goto: P }, { click: { role: 'button', name: 'Recalculate' } }] },
+    { id: 'S6', title: 'Trigger unmounts', steps: [{ goto: P }, { open: { role: 'button', name: 'Edit station' } }, { dismiss: 'Escape' }] },
+    { id: 'S7', title: 'Frozen clock', steps: [{ goto: P }, { expect: { css: '#year' }, text: 'Year 2030' }] },
+    { id: 'S8', title: 'Scoped duplicate', steps: [{ goto: P }, { click: { role: 'button', name: '2 Danger', within: { role: 'navigation', name: 'Rivers' } } }] },
+    { id: 'S9', title: 'Ambiguous duplicate', steps: [{ goto: P }, { click: { role: 'button', name: '2 Danger' } }] },
+  ] };
+  before(async () => {
+    r = await audit('panel-page.html');
+    const latest = path.join(r.dir, '.audit', 'artifacts', 'latest');
+    inv = await readJson(path.join(latest, 'inventory.json'));
+    await writeJson(path.join(r.dir, '.audit', 'stories.json'), STORIES);
+    smoke = await run('smoke-spec.mjs', ['--run', '--clock', '2030-05-01T00:00:00Z'], { cwd: r.dir, timeout: 300000 });
+    runJson = await readJson(path.join(latest, 'stories-run.json'));
+    const s = await run('score-evidence.mjs', [], { cwd: r.dir });
+    assert.equal(s.code, 0, s.stderr);
+    diag = await readJson(path.join(r.dir, '.audit', 'diagnosis.json'));
+  });
+  const story = (id) => runJson.stories.find((s) => s.id === id);
+
+  test('inventory names match Playwright getByRole: "2 Danger" (not "2Danger"), sr-only text kept; scoped locators resolve to exactly 1', async () => {
+    const reps = inv.viewports.desktop.classes.flatMap((c) => c.representatives);
+    const badges = reps.filter((m) => m.name === '2 Danger');
+    assert.equal(badges.length, 2, JSON.stringify(reps.map((m) => m.name)));
+    assert.ok(!reps.some((m) => /2Danger/.test(m.name)));
+    assert.deepEqual(badges.map((m) => m.ambiguous), [2, 2]);
+    assert.deepEqual(badges.map((m) => m.locator.within).sort((a, b) => a.role.localeCompare(b.role)),
+      [{ role: 'navigation', name: 'Rivers' }, { role: 'region', name: 'Lakes' }]);
+    assert.ok(reps.some((m) => m.name === 'Settings'), 'visually-hidden (sr-only) text is part of the accessible name');
+    // Ground truth: every representative locator resolves to exactly one element with the skill's real Playwright.
+    const { chromium } = createRequire(path.join(SKILL, 'package.json'))('playwright');
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await page.goto(r.url);
+      for (const m of reps) {
+        const L = m.locator;
+        const base = L.within ? page.getByRole(L.within.role, L.within.name ? { name: L.within.name } : {}) : page;
+        const loc = L.text ? base.getByText(L.text, { exact: !!L.exact }) : base.getByRole(L.role, { name: L.name, exact: !!L.exact });
+        assert.equal(await loc.count(), 1, JSON.stringify(L));
+      }
+      assert.deepEqual(reps.find((m) => m.name === 'Gauges').locator, { text: 'Gauges', exact: true }, '<summary> has no ARIA role in Playwright: exact text');
+    } finally { await browser.close(); }
+  });
+
+  test('resting page: LAY-DEADSPACE (sparse bar only, not the split bar or full-bleed header), IA-BURIED-SIBLINGS (not the <details> twin)', () => {
+    const d = r.report.viewports.desktop.defects;
+    const dead = d.find((x) => x.id === 'LAY-DEADSPACE');
+    assert.deepEqual(dead.samples.map((s) => s.selector), ['div#deadbar'], JSON.stringify(dead));
+    const buried = d.find((x) => x.id === 'IA-BURIED-SIBLINGS');
+    assert.deepEqual(buried.samples.map((s) => [s.panel, s.selector]), [['aside.sheet', 'ul#readings']], JSON.stringify(buried));
+    assert.deepEqual(buried.samples[0].buriedLabels, ['Legend']);
+  });
+
+  test('FOCUS-OBSCURED split: fully hidden → P0 (2.4.11 AA); half covered → P2 (2.4.12 AAA)', () => {
+    const f = r.report.viewports.desktop.focusObscured;
+    assert.deepEqual(f.map((o) => [o.element, o.level]), [['BUTTON:under-full', 'hidden'], ['BUTTON:under-part', 'partial']]);
+    const sev = Object.fromEntries(diag.defects.filter((x) => x.id === 'FOCUS-OBSCURED').map((x) => [x.location, x.severity]));
+    assert.deepEqual(sev, { 'focus:hidden': 'P0', 'focus:partial': 'P2' });
+  });
+
+  test('capture checkpoint: PNG + panel PNG written; TYP-CLIP found only in the OPEN popover', async () => {
+    assert.equal(smoke.code, 0, smoke.stderr);
+    const cps = path.join(r.dir, '.audit', 'artifacts', 'latest', 'checkpoints');
+    assert.ok(await exists(path.join(cps, 'S1-layers-open.png')));
+    assert.ok(await exists(path.join(cps, 'S1-layers-open-panel.png')));
+    assert.equal((await readJson(path.join(cps, 'index.json')))[0].name, 'layers-open');
+    assert.ok(!r.report.viewports.desktop.defects.some((x) => x.id === 'TYP-CLIP'), 'hidden at rest');
+    const clip = story('S1').checks.find((c) => c.id === 'TYP-CLIP');
+    assert.equal(clip.checkpoint, 'S1/layers-open');
+    assert.equal(clip.samples[0].selector, 'span.clip');
+    const d = diag.defects.find((x) => x.id === 'TYP-CLIP');
+    assert.ok(d.viewports.includes('checkpoint:S1/layers-open'), JSON.stringify(d));
+  });
+
+  test('LAY-SHIFT-ON-TOGGLE: the growing switch moves the plain-<div> popover; the inert one does not', () => {
+    const shifts = story('S1').checks.filter((c) => c.id === 'LAY-SHIFT-ON-TOGGLE');
+    assert.deepEqual(shifts.map((c) => [c.step, c.selector]), [[4, 'div#layers']], JSON.stringify(shifts));
+    assert.match(shifts[0].detail, /moved the panel 80px/);
+  });
+
+  test('LAY-LOCALE-WRAP: lang change wraps the toolbar and strands the divider; "locale": true catches an SPA that keeps lang; untagged does not', () => {
+    const wrap = (id) => story(id).checks.filter((c) => c.id === 'LAY-LOCALE-WRAP');
+    assert.match(wrap('S2')[0].detail, /lang "en" → "es".*wrapped from 1 row to 2 and left a divider stranded/);
+    assert.equal(wrap('S3').length, 1);
+    assert.equal(wrap('S4').length, 0);
+  });
+
+  test('PERF-INTERACTION: a 350ms click handler is P1 with a script culprit', () => {
+    const p = story('S5').perf;
+    assert.ok(p.durationMs > 300, JSON.stringify(p));
+    assert.equal(p.severity, 'P1');
+    assert.match(p.culprit, /recalc/);
+    assert.ok(diag.defects.some((x) => x.id === 'PERF-INTERACTION' && x.location === 'story:S5' && x.severity === 'P1'));
+    assert.ok(!diag.defects.some((x) => x.id === 'PERF-INTERACTION' && x.location !== 'story:S5'));
+  });
+
+  test('unmounted trigger fails fast (no 30s timeout) and names where focus went', () => {
+    const s = story('S6');
+    assert.equal(s.status, 'FAIL');
+    assert.match(s.failure.message, /no longer in the DOM \(unmounted\); focus is on <body>/);
+    assert.ok(s.ms < 10000, `${s.ms}ms`);
+  });
+
+  test('--clock parity: frozen Date in stories; mismatch with the real-time probe is warned', () => {
+    assert.equal(r.report.clock, 'real');
+    assert.equal(runJson.clock, '2030-05-01T00:00:00.000Z');
+    assert.equal(story('S7').status, 'PASS');
+    assert.ok(smoke.json.warnings.some((w) => /clock mismatch: probe-matrix ran with clock real/.test(w)));
+  });
+
+  test('duplicate labels: scoped target passes; unscoped is INCONCLUSIVE with the inventory hint (and warned at validation)', () => {
+    assert.equal(story('S8').status, 'PASS');
+    assert.equal(story('S9').status, 'INCONCLUSIVE');
+    assert.match(story('S9').failure.message, /ambiguous target button "2 Danger" matches 2 elements; use the inventory locator/);
+    assert.ok(smoke.json.warnings.some((w) => /S9 step 2: button "2 Danger" is ambiguous/.test(w)));
+  });
+
+  test('real time by default: without --clock the page sees the current year', async () => {
+    const stories = path.join(r.dir, '.audit', 'stories-real.json');
+    await writeJson(stories, { stories: [{ id: 'R1', steps: [{ goto: P }, { expect: { css: '#year' }, text: `Year ${new Date().getFullYear()}` }] }] });
+    const real = await run('smoke-spec.mjs', ['--run', '--stories', stories], { cwd: r.dir, timeout: 120000 });
+    assert.equal(real.code, 0, real.stderr);
+    assert.equal(real.json.run.R1, 'PASS');
+    assert.ok(!real.json.warnings.some((w) => /clock mismatch/.test(w)));
   });
 });

@@ -37,20 +37,25 @@ Audit and refactor web interfaces using deterministic browser/AST probes, mode-s
 ## Execution Workflow
 
 ### Phase 0: Pre-Flight, Session & Surface Classification
-1. `node <skill>/scripts/preflight.mjs <url> [--allow-non-local]` — classifies the target (LOCAL/NON-LOCAL), checks deps + server, starts the audit session (`.audit/session.json`, auto-expires after 12h), archives stale runs, seeds `.audit/state-matrix.json`.
+1. `node <skill>/scripts/preflight.mjs <url> [--allow-non-local] [--audience general-public|prosumer|technical-specialist]`
+   - Classifies the target (LOCAL/NON-LOCAL), checks deps + server and starts the audit session (`.audit/session.json`, auto-expires after 12h).
+   - A new session archives the previous run, including the whole `artifacts/latest/` folder, and seeds `.audit/state-matrix.json`.
+   - **Audience** (default `general-public`) is who must understand the UI without help. It calibrates the `CX-*` comprehension findings. Ask the user if it is unclear.
 2. Load `DESIGN.md`, `PRODUCT.md`, `.interface-design/system.md` if present. If missing, bootstrap from `<skill>/assets/DESIGN.md.template` (or `npx dembrandt <url> --design-md --dark-mode`).
 3. Classify the route's surface mode: **Operate** (dashboards/tools/forms), **Persuade** (landing/pricing), **Read** (docs/articles), or **Experience** (portfolios). Set `surfaceMode` and `required` cells in `.audit/state-matrix.json`.
 
 ### Phase 1: Read-Only Probe & Evidence Triage (no source edits)
 Prefer a read-only subagent for this phase where the host supports one (see `adapters/`).
 1. `node <skill>/scripts/static-slop-scan.mjs <src-dirs> --json .audit/artifacts/latest/static.json`
-2. `node <skill>/scripts/probe-matrix.mjs <url> [--api-glob "**/api/**"] [--allow-non-local]`
-3. Read `references/01-diagnose-rubric.md`. Using the probe summary and the viewport captures, write `.audit/artifacts/latest/critic-evidence.json` (`assets/critic-evidence.schema.json`) with **only** catalog IDs + `file:line`/selector citations. Do not re-emit probe/static IDs.
-4. **Story flows** (`references/06-story-flows.md`). Group `inventory.json` into 3–6 stories that cover every unique interactive pattern and write them to `.audit/stories.json`. Then run `node <skill>/scripts/smoke-spec.mjs --run`.
-   - Destructive controls are refused, and `--run` is refused on NON-LOCAL targets without consent.
-   - A failed read-back (a silent no-op) becomes `FLOW-READBACK` (P1).
+2. `node <skill>/scripts/probe-matrix.mjs <url> [--api-glob "**/api/**"] [--allow-non-local] [--clock <iso>]`. Real time by default; use `--clock` only when the UI must be frozen in time, and pass the same flag to `smoke-spec.mjs`.
+3. **Story flows** (`references/06-story-flows.md`). Group `inventory.json` into 3–6 stories that cover every unique interactive pattern and write them to `.audit/stories.json`.
+   - Add a `{ "capture": "<name>" }` checkpoint after every popover, sheet, drawer, menu, dialog or language switch they open, so the open state is judged, not only the resting page.
+   - Tag language-switch clicks with `"locale": true`. Use the inventory's `locator` (with `exact`/`within`) for duplicate labels.
+   - Run `node <skill>/scripts/smoke-spec.mjs --run [--clock <iso>]`. Destructive controls are refused, and `--run` is refused on NON-LOCAL targets without consent.
+   - A failed read-back (a silent no-op, focus not returned, an unmounted trigger) becomes `FLOW-READBACK` (P1). The run also measures `LAY-SHIFT-ON-TOGGLE`, `LAY-LOCALE-WRAP`, `PERF-INTERACTION` and checkpoint layout checks.
    - Coverage goes to `coverage.md`; it is report-only.
-5. `node <skill>/scripts/score-evidence.mjs` → `.audit/diagnosis.json` + P0–P3 queue. The first run snapshots `.audit/artifacts/baseline/`.
+4. Read `references/01-diagnose-rubric.md`. Using the probe summary, the viewport captures **and** `checkpoints/*.png`, write `.audit/artifacts/latest/critic-evidence.json` (`assets/critic-evidence.schema.json`) with **only** catalog IDs + `file:line`/selector citations. Include the **Zero-Context Novice** pass (`CX-*`, rubric §2) for the session's audience. Do not re-emit probe/static IDs.
+5. `node <skill>/scripts/score-evidence.mjs` → `.audit/diagnosis.json` + P0–P3 queue. The first run snapshots `.audit/artifacts/baseline/`. `CX-*` severities are set from the audience; `.audit-ignore.json` waivers become `DEFERRED`.
 6. Report strictly as a `| Severity | Location | Before | After | Why |` table, starting with what to delete or hide. Then add the **Tool Status** lines (PASS/FAIL/SKIPPED/INCONCLUSIVE, from `probe.json` `toolStatus`), any `EXCLUDED (safety)` controls, and, for mobile-facing routes, the **Real-device check** (rubric §5). Add the Coverage Matrix from `coverage.md`. **Stop and get approval before Phase 2** unless the user asked for autonomous fixing.
 
 ### Phase 2: Subtraction & IA (`distill`)
@@ -75,14 +80,17 @@ Read `references/04-states-and-copy.md`. Close every required cell in `.audit/st
 ## Script Reference
 | Script | Purpose |
 | :--- | :--- |
-| `preflight.mjs <url>` / `--end [--force]` | Session lifecycle, LOCAL/NON-LOCAL target classification, dependency + reachability checks |
-| `static-slop-scan.mjs <paths> --json <out>` | Tier-A regex anti-slop scan (`--from-hook` for PostToolUse) |
-| `probe-matrix.mjs <url>` | Interactive inventory (`inventory.json`), element boxes (`boxes.json`), 5 viewports (incl. 667×375 landscape), axe, WCAG+APCA contrast, focus obscuration, forced `:focus-visible`/`:hover`, alignment, chrome collisions, clipped text, mobile CSS guardrails, RTL, empty/error states; read-only on NON-LOCAL targets |
+| `preflight.mjs <url> [--audience …]` / `--end [--force]` | Session lifecycle, audience, LOCAL/NON-LOCAL target classification, dependency + reachability checks, `git check-ignore` |
+| `static-slop-scan.mjs <paths> --json <out>` | Tier-A regex anti-slop scan (`--from-hook` for PostToolUse); mask-rule black/white exempt; honours `.audit-ignore.json` |
+| `probe-matrix.mjs <url> [--clock <iso>]` | Interactive inventory (`inventory.json`, Playwright-exact accessible names, scoped locators for duplicates), element boxes (`boxes.json`), 5 viewports (incl. 667×375 landscape), axe, WCAG+APCA contrast, focus obscuration (hidden/partial), forced `:focus-visible`/`:hover`, alignment, chrome collisions, dead-space bars, buried panel siblings, clipped text, mobile CSS guardrails, RTL, empty/error states; read-only on NON-LOCAL targets |
 | `score-evidence.mjs` | Deterministic scoring, dedupe, status carry-forward, baseline snapshot |
 | `set-status.mjs` | Apply verdicts / waivers |
-| `smoke-spec.mjs [--run] [--emit]` | Validate `.audit/stories.json`, run it with read-back checks (`FLOW-READBACK`), coverage matrix, runner-safe Playwright spec |
+| `smoke-spec.mjs [--run] [--emit] [--clock <iso>]` | Validate `.audit/stories.json`, run it with read-back checks (`FLOW-READBACK`), `capture` checkpoints, toggle shift / locale wrap / interaction-jank measurements, coverage matrix, runner-safe Playwright spec |
 | `visual-triage.mjs` | Region diff vs baseline (pure-JS BlazeDiff, `[data-audit-mask]` skipped, 25px noise floor) → labelled regions + `pair.png` ROI crops |
 | `gate-check.mjs --mode pre-edit\|pre-bash\|closure` | Hook enforcement (inert without an active session) |
+
+## Waivers
+Intentional exceptions (a chart or map palette that must use literal colours, a deliberately sparse attribution strip) go in `<project>/.audit-ignore.json`: `{ "waivers": [{ "id": "SLOP-RAW-COLOR", "path": "src/map/**", "reason": "MapLibre paint spec" }] }`. `id` may be a glob, `path` matches files and `location` matches selectors. Every waiver needs a `reason`. P0 findings are never waivable. Waived findings stay visible as `DEFERRED` with the reason, and removing the waiver reopens them.
 
 ## Platform Notes
 Hooks are optional accelerators; without them, follow the invariants by instruction. Install guides: `adapters/claude-code/` (hooks + `ui-auditor` / `ui-verifier` subagents), `adapters/antigravity/`, `adapters/generic/`.

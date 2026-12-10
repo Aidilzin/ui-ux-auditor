@@ -28,4 +28,7 @@
 - [ ] Per-viewport `ERG-TARGET` thresholds in the merged defect detail (24px desktop vs 44px mobile currently collapse into the first viewport's text).
 - [ ] Loading-state probe (delay the mocked API and capture skeleton vs spinner geometry).
 - [ ] Interpreter one-liners (`node -e`, `python -c` writing files) and deletions (`rm`, `git rm`) are not caught by the `pre-bash` gate.
-- [ ] `FOCUS-OBSCURED`: in addition to the v0.1.2 full-bleed exemption, report "entirely hidden" (WCAG 2.4.11 AA) separately from "partially hidden" (2.4.12 AAA) instead of a single 20% threshold.
+- [x] `FOCUS-OBSCURED`: "entirely hidden" (WCAG 2.4.11 AA, P0) is now reported separately from "partially hidden" (2.4.12 AAA, P2). Done in 2.1.0.
+- [ ] Field-test 2.1.0 on `flood-monitor`: checkpoint captures with real popovers/sheets, the CX pass with `--audience general-public`, and LoAF culprits on production builds.
+- [ ] `LAY-LOCALE-WRAP` only compares bars it saw before the click; bars mounted by the locale switch itself are not judged.
+- [ ] `IA-BURIED-SIBLINGS` scroll-cue detection is heuristic (fade masks, sticky chips, jump links); consider `[data-scroll-indicator]` guidance in DESIGN.md.

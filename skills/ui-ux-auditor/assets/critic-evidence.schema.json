@@ -3,20 +3,65 @@
   "$id": "ui-ux-auditor/critic-evidence.schema.json",
   "title": ".audit/artifacts/latest/critic-evidence.json (written by the Phase 1 critic / ui-auditor)",
   "type": "object",
-  "required": ["items"],
+  "required": [
+    "items"
+  ],
   "properties": {
     "items": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "domain", "weight", "location", "detail"],
+        "required": [
+          "id",
+          "domain",
+          "weight",
+          "location",
+          "detail"
+        ],
         "properties": {
-          "id": { "type": "string", "description": "Catalog ID from references/01-diagnose-rubric.md, e.g. VH-01, MC-02" },
-          "domain": { "enum": ["IA", "VH", "SNR", "PD", "MC", "CL", "UX"] },
-          "weight": { "type": "integer", "minimum": -5, "maximum": 5, "description": "Signed catalog weight; negative = defect" },
-          "severity": { "enum": ["P0", "P1", "P2", "P3"], "description": "Optional override; otherwise derived from weight (≤-5 P0, ≤-3 P1, <0 P2)" },
-          "location": { "type": "string", "description": "file:line or CSS selector — required citation" },
-          "detail": { "type": "string" }
+          "id": {
+            "type": "string",
+            "description": "Catalog ID from references/01-diagnose-rubric.md, e.g. VH-01, MC-02, CX-JARGON"
+          },
+          "domain": {
+            "enum": [
+              "IA",
+              "VH",
+              "SNR",
+              "PD",
+              "MC",
+              "CL",
+              "CX",
+              "UX"
+            ]
+          },
+          "weight": {
+            "type": "integer",
+            "minimum": -5,
+            "maximum": 5,
+            "description": "Signed catalog weight; negative = defect"
+          },
+          "severity": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ],
+            "description": "Optional override; otherwise derived from weight (≤-5 P0, ≤-3 P1, <0 P2). Ignored for CX-* items: score-evidence.mjs sets their severity from the session audience"
+          },
+          "location": {
+            "type": "string",
+            "description": "file:line or CSS selector — required citation"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "checkpoint": {
+            "type": "string",
+            "pattern": "^[^/]+/[A-Za-z0-9_-]+$",
+            "description": "Optional: the smoke-spec capture the evidence comes from, as <story>/<name> (checkpoints/<story>-<name>.png)"
+          }
         }
       }
     }

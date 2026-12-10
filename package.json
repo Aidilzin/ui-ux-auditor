@@ -1,6 +1,6 @@
 {
   "name": "ui-ux-auditor",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Development project for the ui-ux-auditor agent skill (tests, fixtures, packaging).",
   "type": "module",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "setup": "cd skills/ui-ux-auditor && npm install && npx playwright install chromium",
-    "test": "node --test test/unit.test.mjs test/batch2.test.mjs",
+    "test": "node --test test/unit.test.mjs test/batch2.test.mjs test/v21.test.mjs",
     "test:integration": "node --test test/integration.test.mjs",
     "test:all": "node --test test/*.test.mjs",
     "install:global": "node scripts/install-global.mjs"

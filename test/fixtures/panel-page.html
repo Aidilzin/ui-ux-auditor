@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panel fixture (v2.1)</title>
+<style>
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #111; background: #fff; }
+  button { font: inherit; min-height: 44px; min-width: 44px; }
+  :focus-visible { outline: 2px solid #0369a1; outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+  /* Full-bleed fixed header: never LAY-DEADSPACE. */
+  .topbar { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #fff; border-bottom: 1px solid #ccc; display: flex; align-items: center; padding: 0 16px; z-index: 3; }
+  .topbar h1 { font-size: 20px; margin: 0; }
+  /* LAY-DEADSPACE: 640px floating bar, two buttons on the left, the right ~70% empty. */
+  #deadbar { position: fixed; top: 72px; left: 40px; width: 640px; height: 48px; box-sizing: border-box; padding: 2px 8px; background: #f1f5f9; display: flex; gap: 8px; z-index: 2; }
+  #deadbar button { width: 90px; }
+  /* Not dead space: justify-content: space-between with content at both ends. */
+  #splitbar { position: fixed; top: 72px; left: 720px; width: 480px; height: 48px; box-sizing: border-box; padding: 2px 8px; background: #f1f5f9; display: flex; justify-content: space-between; z-index: 2; }
+  #splitbar button { width: 90px; }
+
+  main { padding: 140px 24px 24px; }
+  .badges { display: flex; gap: 16px; }
+  .badge .count { display: inline-flex; padding: 0 4px; background: #fde68a; }
+  .badge .lbl { display: inline-block; }
+
+  .sheets { display: grid; grid-template-columns: 320px 320px; gap: 24px; margin-top: 12px; }
+  .sheet { height: 300px; overflow-y: auto; border: 1px solid #ccc; }
+  .sheet ul { margin: 0; padding: 0 8px; list-style: none; }
+  .sheet li { height: 24px; }
+  .sheet section { padding: 8px; }
+
+  #tools { display: flex; flex-wrap: wrap; gap: 8px; width: 500px; margin-top: 16px; }
+  #tools button { width: 100px; }
+  html[lang="es"] #tools button, #tools.de button { width: 160px; }
+  #tools .divider { width: 2px; height: 32px; align-self: center; background: #999; }
+
+  /* Plain <div> popover (no role, no [popover]): LAY-SHIFT-ON-TOGGLE must still find it (fixed-ancestor fallback). */
+  #layers { position: fixed; right: 24px; bottom: 24px; width: 300px; padding: 12px; background: #fff; border: 1px solid #111; z-index: 4; }
+  #layers .extra { height: 80px; margin: 0; }
+  #layers .clip { display: block; width: 90px; overflow: hidden; white-space: nowrap; }
+
+  /* Focus obscuration: one control fully under the cover (2.4.11 AA, P0), one half under it (2.4.12 AAA, P2). */
+  #cover { position: fixed; left: 0; top: 820px; width: 300px; height: 80px; background: #fff; z-index: 6; }
+  #under-full { position: fixed; left: 20px; top: 830px; width: 100px; height: 44px; z-index: 1; }
+  #under-part { position: fixed; left: 250px; top: 830px; width: 100px; height: 44px; z-index: 1; }
+
+  [role="dialog"] { position: fixed; top: 160px; left: 50%; transform: translateX(-50%); width: 320px; padding: 16px; background: #fff; border: 1px solid #111; z-index: 7; }
+</style>
+</head>
+<body>
+  <header class="topbar"><h1>Flood map</h1></header>
+  <div id="deadbar"><button type="button">Zoom in</button><button type="button">Zoom out</button></div>
+  <div id="splitbar"><button type="button">Previous</button><button type="button">Next</button></div>
+
+  <main>
+    <div class="badges">
+      <nav aria-label="Rivers"><button type="button" class="badge"><span class="count">2</span><span class="lbl">Danger</span></button></nav>
+      <section aria-label="Lakes"><button type="button" class="badge"><span class="count">2</span><span class="lbl">Danger</span></button></section>
+      <button type="button" id="settings"><span aria-hidden="true">⚙</span><span class="sr-only">Settings</span></button>
+      <button type="button" id="layers-btn" aria-expanded="false" aria-controls="layers">Layers</button>
+      <button type="button" id="es">Español</button>
+      <button type="button" id="de">Deutsch</button>
+      <button type="button" id="recalc">Recalculate</button>
+      <button type="button" id="edit">Edit station</button>
+    </div>
+    <p id="year"></p>
+
+    <div class="sheets">
+      <aside class="sheet" aria-label="Station sheet">
+        <ul id="readings"></ul>
+        <section><h2>Legend</h2><p>Blue: normal. Red: danger.</p></section>
+      </aside>
+      <aside class="sheet" aria-label="Gauge sheet">
+        <details open><summary>Gauges</summary><ul id="gauges"></ul></details>
+        <section><h2>Sources</h2><p>Gauge network.</p></section>
+      </aside>
+    </div>
+
+    <div id="tools" role="toolbar" aria-label="Map tools">
+      <button type="button" data-en="Pan" data-es="Desplazar el mapa" data-de="Karte verschieben">Pan</button>
+      <button type="button" data-en="Measure" data-es="Medir distancias" data-de="Entfernung messen">Measure</button>
+      <span class="divider" role="separator" aria-orientation="vertical"></span>
+      <button type="button" data-en="Print" data-es="Imprimir la vista" data-de="Ansicht drucken">Print</button>
+      <button type="button" data-en="Share" data-es="Compartir enlace" data-de="Link teilen">Share</button>
+    </div>
+  </main>
+
+  <div id="layers" hidden>
+    <strong>Map layers</strong>
+    <span class="clip">Precipitation radar (experimental)</span>
+    <button type="button" role="switch" aria-checked="false" id="sw-rivers">Rivers</button>
+    <button type="button" role="switch" aria-checked="false" id="sw-labels">Labels</button>
+    <p class="extra" id="rivers-extra" hidden>River gauges are shown as circles.</p>
+  </div>
+
+  <div id="cover"></div>
+  <button type="button" id="under-full">Hidden action</button>
+  <button type="button" id="under-part">Half action</button>
+
+  <div id="dlg" role="dialog" aria-modal="true" aria-label="Edit station details" hidden>
+    <p>Riverside</p>
+    <button type="button" id="dlg-close">Close</button>
+  </div>
+
+  <script>
+    document.getElementById('year').textContent = 'Year ' + new Date().getFullYear();
+    for (const [id, n] of [['readings', 30], ['gauges', 30]]) {
+      const ul = document.getElementById(id);
+      for (let i = 1; i <= n; i++) { const li = document.createElement('li'); li.textContent = `Reading ${i}: ${(i * 0.37).toFixed(2)} m`; ul.appendChild(li); }
+    }
+    const layersBtn = document.getElementById('layers-btn');
+    const layers = document.getElementById('layers');
+    layersBtn.addEventListener('click', () => {
+      const open = layersBtn.getAttribute('aria-expanded') !== 'true';
+      layersBtn.setAttribute('aria-expanded', String(open));
+      layers.hidden = !open;
+    });
+    const sw = (id, after) => document.getElementById(id).addEventListener('click', (e) => {
+      const on = e.currentTarget.getAttribute('aria-checked') !== 'true';
+      e.currentTarget.setAttribute('aria-checked', String(on));
+      after?.(on);
+    });
+    // Rivers grows the bottom-anchored popover by 80px: its top jumps (LAY-SHIFT-ON-TOGGLE). Labels changes nothing.
+    sw('sw-rivers', (on) => { document.getElementById('rivers-extra').hidden = !on; });
+    sw('sw-labels');
+
+    const relabel = (lang) => { for (const b of document.querySelectorAll('#tools button')) b.textContent = b.dataset[lang]; };
+    document.getElementById('es').addEventListener('click', () => { document.documentElement.lang = 'es'; relabel('es'); });
+    // An SPA that forgets <html lang>: only a story step tagged "locale": true catches this one.
+    document.getElementById('de').addEventListener('click', () => { document.getElementById('tools').classList.add('de'); relabel('de'); });
+
+    document.getElementById('recalc').addEventListener('click', () => { const end = performance.now() + 350; while (performance.now() < end) { /* busy */ } });
+
+    // The trigger unmounts while the dialog is open, so focus can never return to it.
+    const dlg = document.getElementById('dlg');
+    document.getElementById('edit').addEventListener('click', (e) => {
+      const trigger = e.currentTarget;
+      dlg.hidden = false;
+      document.getElementById('dlg-close').focus();
+      const note = document.createElement('span'); note.textContent = 'Editing…';
+      trigger.replaceWith(note);
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !dlg.hidden) { dlg.hidden = true; document.activeElement?.blur?.(); } });
+  </script>
+</body>
+</html>

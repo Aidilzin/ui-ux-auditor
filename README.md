@@ -9,7 +9,8 @@ An agent skill that audits and refactors web UIs to top-tier product standards i
 Works with Claude Code, Antigravity, and any Agent Skills–compatible host (Node 18+).
 
 **Versions**
-- **v2 (this branch)** is the evidence-catalog architecture, developed as `ui-ux-audit-fix` 0.1.0–0.2.0 and renamed here for 2.0.0. It includes the best of v1: target safety, the destructive-control blocklist, mobile CSS guardrails, story flows with read-back and a coverage matrix.
+- **v2.1.0 (current)** adds post-click `capture` checkpoints and five deterministic checks: `LAY-DEADSPACE`, `LAY-SHIFT-ON-TOGGLE`, `LAY-LOCALE-WRAP`, `IA-BURIED-SIBLINGS` and `PERF-INTERACTION`. It also adds an audience-aware Zero-Context Novice pass (`CX-*`), Playwright-exact accessible names, `--clock` parity, `.audit-ignore.json` waivers and recalibrated severities. See `CHANGELOG.md`.
+- **v2** is the evidence-catalog architecture, developed as `ui-ux-audit-fix` 0.1.0–0.2.0 and renamed here for 2.0.0. It includes the best of v1: target safety, the destructive-control blocklist, mobile CSS guardrails, story flows with read-back and a coverage matrix.
 - **v1** is the original DOM-inspector / story-flow auditor, kept at tag `v1.0.0` (`git checkout v1.0.0`).
 
 See `CHANGELOG.md` for what was harvested from v1.
@@ -56,5 +57,9 @@ If you used the pre-rename `ui-ux-audit-fix` skill, delete `~/.claude/skills/ui-
 
 ## Session model
 `preflight.mjs <url>` starts an audit session (`.audit/session.json`, expires after 12h). Hooks and gates do nothing outside a session.
+
+`preflight.mjs <url> --audience general-public|prosumer|technical-specialist` records who must understand the UI; it calibrates the `CX-*` comprehension findings. A new session archives the previous `artifacts/latest/`.
+
+Intentional exceptions (e.g. a chart or map palette) go in `<project>/.audit-ignore.json` as `{ "waivers": [{ "id", "path" | "location", "reason" }] }`. They show up as `DEFERRED`, and P0 can never be waived.
 
 `preflight.mjs --end` refuses to close while P0/P1 defects or required UI states are open. `--end --force` is for crash recovery.

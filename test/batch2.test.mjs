@@ -259,7 +259,7 @@ describe('Batch 2 pipeline wiring', () => {
     assert.ok(!(await readJson(path.join(dir, '.audit', 'diagnosis.json'))).defects.some((d) => d.id === 'FLOW-READBACK'));
   });
 
-  test('a new session archives stale stories.json and stories-run.json', async () => {
+  test('a new session archives stale stories.json and stories-run.json (v2.1: inside archived latest/)', async () => {
     const { serveFixtures } = await import('./helpers.mjs');
     const srv = await serveFixtures();
     try {
@@ -269,9 +269,11 @@ describe('Batch 2 pipeline wiring', () => {
       await writeJson(path.join(dir, '.audit', 'diagnosis.json'), minimalDiagnosis([]));
       const r = await run('preflight.mjs', [`${srv.base}/good-page.html`, '--skip-deps'], { cwd: dir });
       assert.equal(r.code, 0, r.stderr);
-      assert.match(r.stdout, /Archived stale .*stories\.json.*stories-run\.json/);
+      assert.match(r.stdout, /Archived stale .*stories\.json.*latest/);
       assert.ok(!(await exists(path.join(dir, '.audit', 'stories.json'))));
       assert.ok(!(await exists(path.join(dir, '.audit', 'artifacts', 'latest', 'stories-run.json'))));
+      const [stamp] = await fs.readdir(path.join(dir, '.audit', 'archive'));
+      assert.ok(await exists(path.join(dir, '.audit', 'archive', stamp, 'latest', 'stories-run.json')), 'v2.1: the whole latest/ folder is archived');
     } finally { srv.server.close(); }
   });
 

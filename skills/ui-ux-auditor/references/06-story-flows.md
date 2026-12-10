@@ -9,11 +9,14 @@ Read this before writing `.audit/stories.json` (Phase 1 step 4). Scripts do the 
 - **Representatives:** each class has **one representative per state**.
 - **Exclusions:** classes marked `"excluded"` are destructive or account-altering controls, judged by action verb or `href` (delete, log out, pay, publish…), never by a `danger` style. **Never target them.**
 - **Cost:** 40 identical station rows cost one class, not 40 steps. Test one representative per *distinct state*, for example one normal, one warning and one danger.
+- **Names and duplicate labels:** `name` is the accessible name exactly as Playwright's `getByRole` computes it (`"2 Danger"`, never `"2Danger"`; screen-reader-only text included). When several controls share a name, the entry has `"ambiguous": N` and its `locator` already adds `exact` and/or `within` (the nearest unique named landmark, dialog or toolbar). **Copy `locator` as your target.** An unresolved one (`"unresolved": true`) needs `testId` or `css`.
 
 ## 2. Write 3–6 stories that cover every non-excluded class
 - **Stories 1–2, core happy paths:** entry → pick a representative item → inspect its detail/drawer → return.
 - **Stories 3–4, secondary controls and state parity:** search, filters, sort, toggles, tabs, popovers, theme and language switches. State must survive each switch (`VH-08`).
 - **Stories 5–6, negative and edge cases:** an empty search (empty state), invalid input with recovery, dialog dismissal (Escape *and* close button), and Back/Forward.
+- **Checkpoints:** after every step that opens a popover, sheet, drawer, menu or dialog, or switches language, add `{ "capture": "<name>" }`. The auditor judges these open states (layout checks, Zero-Context Novice `CX-*` pass), not just the resting page.
+- **Language switches:** tag the click with `"locale": true`. The runner already compares toolbars when `<html lang>` changes, but SPAs often forget to update it.
 
 Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom sheets.
 
@@ -28,7 +31,16 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
   ] },
   { "id": "S2", "title": "Detail dialog", "viewport": "mobile", "steps": [
     { "open": { "role": "button", "name": "Details" } },
+    { "capture": "details-open", "panel": { "role": "dialog" } },
     { "dismiss": "Escape" }
+  ] },
+  { "id": "S3", "title": "Layers and language", "steps": [
+    { "toggle": { "role": "button", "name": "Layers" }, "attr": "aria-expanded" },
+    { "capture": "layers-open" },
+    { "toggle": { "role": "switch", "name": "Rivers" }, "attr": "aria-checked" },
+    { "click": { "role": "button", "name": "2 Danger", "within": { "role": "navigation", "name": "Rivers" } } },
+    { "click": { "role": "button", "name": "Español" }, "locale": true },
+    { "capture": "spanish" }
   ] }
 ] }
 ```
@@ -44,12 +56,15 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
 | `{ "fill": T, "value": "x" }` | Fill an input | Value reads back as `x` |
 | `{ "toggle": T, "attr": "aria-pressed" }` | Click a toggle (`attr`: `aria-pressed` \| `aria-checked` \| `aria-expanded` \| `aria-selected`) | Attribute flips `true`↔`false`. If it stays the same, that's a silent no-op |
 | `{ "open": T, "dialog": D? }` | Click a trigger (`D` defaults to `{ "role": "dialog" }`) | Dialog visible **and** focus inside it |
-| `{ "dismiss": "Escape" \| T, "dialog": D? }` | Press a key or click a close control | Dialog hidden **and** focus returned to the `open` trigger |
+| `{ "dismiss": "Escape" \| T, "dialog": D? }` | Press a key or click a close control | Dialog hidden **and** focus returned to the `open` trigger. If the trigger was unmounted, the step fails at once and names where focus went |
 | `{ "press": "Enter", "target": T? }` | Key press | — |
 | `{ "expect": T, "visible" \| "value" \| "attr" \| "count" \| "focused" \| "text": … }` | Assert an outcome (result count, empty state, `aria-current`…) | It *is* the read-back |
 | `{ "expectUrl": "?q=river" }` | URL contains a substring | — |
 | `{ "back": true }` | Browser Back | — |
 | `{ "ariaSnapshot": T, "snapshot": "- heading \"Stations\" [level=1]" }` | Structural snapshot | Asserted in the emitted spec only; skipped by `--run` |
+| `{ "capture": "name", "panel": T? }` | Checkpoint: `checkpoints/<story>-<name>.png` (+ `-panel.png` of `T`). Names: letters, digits, `-`, `_`; unique per story | Runs `TYP-CLIP`, `LAY-COLLIDE`, `IA-BURIED-SIBLINGS` on the open state |
+
+Any step may add `"locale": true` (it switches language), so the toolbar wrap check runs even when `<html lang>` does not change.
 
 **Targets (`T`)**, in order of preference:
 1. `{ "role": "button", "name": "Save", "exact"?: true }`
@@ -58,6 +73,8 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
 4. `{ "text": … }`
 5. `{ "testId": … }`
 6. `{ "css": "#id" }`, as a last resort
+
+Any target may add `"within": T` to scope it (e.g. `{ "role": "button", "name": "Close", "within": { "role": "dialog", "name": "Layers" } }`). An ambiguous target is warned at validation and reported as INCONCLUSIVE at run time, with the inventory locator to use.
 
 Use names exactly as `inventory.json` lists them, so coverage can match them.
 
@@ -69,4 +86,9 @@ Use names exactly as `inventory.json` lists them, so coverage can match them.
   - `FAIL`: a read-back failed, which becomes `FLOW-READBACK` (P1) and blocks closure until a re-run passes;
   - `INCONCLUSIVE`: an action could not run (missing target, timeout, safety refusal). Fix the story; it is not a product defect.
 - **Coverage:** `coverage.md` is the **Coverage Matrix**: X/Y unique patterns, with states available vs tested and PASS/FAIL per row. A row fails only if its own step failed. Paste it into the report. It is report-only.
+- **Automatic measurements during `--run`** (no extra steps needed; recorded in `stories-run.json` and scored by `score-evidence.mjs`):
+  - `LAY-SHIFT-ON-TOGGLE`: a toggle/switch/checkbox inside an open panel or popover moves it ≥ 16px or makes it collide with fixed chrome.
+  - `LAY-LOCALE-WRAP`: after a language switch, a one-row toolbar wraps or strands a divider.
+  - `PERF-INTERACTION`: the worst UI-triggered Long Animation Frame per story (> 300ms P1, 150–300ms P2), with the culprit script.
+- **Clock:** real time by default. `--clock <iso>` freezes `Date` in `--run` and the emitted spec. Use the same value as `probe-matrix.mjs`; a mismatch is warned.
 - **Spec:** `--emit` (Phase 5) writes the spec where only Playwright collects it (SKILL.md Phase 5 step 3). If the repo lacks `@playwright/test`, it prints the install command instead of installing anything.

@@ -9,6 +9,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // sessions auto-expire after 12h (crash recovery)
+/** Target audiences (preflight --audience); score-evidence.mjs calibrates CX-* severities by it. */
+export const AUDIENCES = ['general-public', 'prosumer', 'technical-specialist'];
 
 export function projectRoot() {
   return path.resolve(process.env.UI_AUDIT_ROOT || process.env.CLAUDE_PROJECT_DIR || process.cwd());

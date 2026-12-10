@@ -2,7 +2,10 @@
 /**
  * Zero-VLM Deterministic UI/UX Probe Engine (Playwright + direct CDPSession).
  *
- * Usage: node scripts/probe-matrix.mjs <url> [--out .audit/artifacts/latest] [--api-glob "**\/api/**"] [--allow-non-local]
+ * Usage: node scripts/probe-matrix.mjs <url> [--out .audit/artifacts/latest] [--api-glob "**\/api/**"] [--allow-non-local] [--clock <iso>]
+ *
+ * Clock: real time by default. `--clock <iso>` freezes Date at that instant; pass the same flag to smoke-spec.mjs
+ * so story read-backs see the same "now" (probe.json records `clock`).
  *
  * Target safety: on a NON-LOCAL host (anything but loopback / *.localhost / *.test) the probe is read-only:
  * the RTL/i18n DOM mutation and the mocked empty/500 API states are SKIPPED unless --allow-non-local is
@@ -19,6 +22,8 @@ import { PATHS, SKILL_DIR } from './lib/session.mjs';
 import { classifyTarget, redactDeep, redactUrl } from './lib/target.mjs';
 import { decodePng } from './lib/png.mjs';
 import { DESTRUCTIVE_HREF_SRC, DESTRUCTIVE_NAME_SRC, TOGGLE_ROLES } from './lib/safety.mjs';
+import { applyClock, clockLabel, parseClock } from './lib/clock.mjs';
+import { REST_CHECKS, runPageChecks } from './lib/page-checks.mjs';
 
 export { decodePng }; // re-exported for existing callers/tests
 
@@ -27,9 +32,14 @@ const req = createRequire(path.join(SKILL_DIR, 'package.json'));
 
 const IS_MAIN = !!process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 const args = IS_MAIN ? process.argv.slice(2) : [];
-const targetUrl = args.find((a, i) => !a.startsWith('--') && !['--out', '--api-glob'].includes(args[i - 1]));
+const targetUrl = args.find((a, i) => !a.startsWith('--') && !['--out', '--api-glob', '--clock'].includes(args[i - 1]));
 if (IS_MAIN && !targetUrl) {
-  console.error('Usage: node scripts/probe-matrix.mjs <url> [--out <dir>] [--api-glob <pattern>] [--allow-non-local]');
+  console.error('Usage: node scripts/probe-matrix.mjs <url> [--out <dir>] [--api-glob <pattern>] [--allow-non-local] [--clock <iso>]');
+  process.exit(1);
+}
+const clock = parseClock(args);
+if (IS_MAIN && clock.error) {
+  console.error(`[probe-matrix] ERROR: ${clock.error}`);
   process.exit(1);
 }
 const getArg = (flag, fallback) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : fallback; };
@@ -195,7 +205,6 @@ async function runLayoutInvariants(page, vp) {
     const vh = window.innerHeight;
     const shown = (el) => { const s = getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05; };
     const fullBleed = (el, r) => el.tagName === 'CANVAS' || r.width * r.height > 0.5 * vw * vh;
-    const DIALOGISH = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [role="tooltip"], [role="menu"], [role="listbox"]';
 
     // ERG-SPACING (mobile) and the WCAG 2.5.8 spacing exception (desktop/tablet ERG-TARGET above is size-only;
     // undersized targets whose 24px circle is clear of every other target are removed from it here).
@@ -243,50 +252,7 @@ async function runLayoutInvariants(page, vp) {
         detail: `Touch targets closer than 8px edge-to-edge: ${tight.slice(0, 3).map((t) => `${t.selector} ${t.gapPx}px`).join('; ')}` });
     }
 
-    // LAY-COLLIDE: fixed/sticky chrome overlapping other fixed/sticky chrome. Dialog/popover overlays,
-    // ancestor/descendant pairs and full-bleed canvases are intended stacking and are ignored.
-    const floating = [];
-    for (const el of document.querySelectorAll('body *')) {
-      const cs = getComputedStyle(el);
-      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
-      if (el.closest(DIALOGISH)) continue;
-      if (!shown(el)) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width * r.height < 100 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
-      if (fullBleed(el, r)) continue;
-      floating.push({ el, r });
-    }
-    const collisions = [];
-    for (let i = 0; i < floating.length; i++) for (let j = i + 1; j < floating.length; j++) {
-      const a = floating[i], b = floating[j];
-      if (related(a, b)) continue;
-      const ow = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
-      const oh = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
-      if (ow >= 4 && oh >= 4) {
-        const sa = sampleOf(a.el, a.r), sb = sampleOf(b.el, b.r);
-        collisions.push({ selector: `${sa.selector} × ${sb.selector}`, text: `${sa.text} × ${sb.text}`.slice(0, 40), width: Math.round(ow), height: Math.round(oh) });
-      }
-    }
-    if (collisions.length) defects.push({ id: 'LAY-COLLIDE', severity: 'P1', selector: 'fixed/sticky', count: collisions.length, samples: samplesOf(collisions),
-      detail: `Floating chrome overlaps other floating chrome: ${brief(collisions)}` });
-
-    // TYP-CLIP: text silently cut off (overflow hidden/clip, no ellipsis). Skips visually-hidden (sr-only) text,
-    // form fields, and marquee/ticker strips.
-    const clipped = [];
-    for (const el of document.querySelectorAll('body *')) {
-      if (clipped.length >= 50) break;
-      if (el.children.length > 2 || ['INPUT', 'TEXTAREA', 'SELECT', 'svg', 'CANVAS'].includes(el.tagName)) continue;
-      if (!el.textContent.trim()) continue;
-      const cs = getComputedStyle(el);
-      if (cs.overflowX !== 'hidden' && cs.overflowX !== 'clip') continue;
-      if (cs.textOverflow === 'ellipsis' || el.clientWidth < 4 || cs.clip !== 'auto' || cs.clipPath !== 'none') continue;
-      if (el.scrollWidth <= el.clientWidth + 2 || !shown(el) || el.closest('[data-marquee], [data-ticker], .marquee, .ticker')) continue;
-      const r = el.getBoundingClientRect();
-      if (r.bottom <= 0 || r.top >= vh) continue;
-      clipped.push({ ...sampleOf(el, r), clippedPx: el.scrollWidth - el.clientWidth });
-    }
-    if (clipped.length) defects.push({ id: 'TYP-CLIP', severity: 'P1', selector: 'text:clipped', count: clipped.length, samples: samplesOf(clipped),
-      detail: `Text cut off without an ellipsis or full-text path: ${clipped.slice(0, 3).map((c) => `${c.selector} "${c.text.slice(0, 20)}" (-${c.clippedPx}px)`).join('; ')}` });
+    // LAY-COLLIDE and TYP-CLIP live in lib/page-checks.mjs (shared with smoke-spec checkpoints).
 
     // TYP-CAPS: all-caps text below 11px (text-transform or literal capitals).
     const caps = [];
@@ -437,11 +403,12 @@ export async function collectInventory(page) {
       '[role="checkbox"], [role="radio"], [role="menuitem"], [role="option"], [role="combobox"], [role="slider"], [tabindex]:not([tabindex="-1"]), [aria-haspopup], [aria-expanded]';
     const STATE_CLASS = /^(is-|has-)|^(active|selected|current|open|opened|expanded|disabled|danger|warning|warn|critical|error|success|ok|normal|info|muted)$/i;
     const SEVERITY = /^(danger|warning|warn|critical|error|success|info)$/i;
-    const text = (n) => (n?.textContent || '').replace(/\s+/g, ' ').trim();
+    const norm = (s) => String(s || '').replace(/[​­]/g, '').replace(/\s+/g, ' ').trim();
     const implicitRole = (el) => {
       const t = el.tagName;
       if (t === 'A') return 'link';
-      if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
+      if (t === 'BUTTON') return 'button';
+      // <summary> has NO implicit ARIA role in Playwright's mapping (getByRole('button') never finds it): 'generic'.
       if (t === 'SELECT') return el.multiple ? 'listbox' : 'combobox';
       if (t === 'TEXTAREA') return 'textbox';
       if (t === 'INPUT') {
@@ -450,32 +417,137 @@ export async function collectInventory(page) {
       }
       return 'generic';
     };
-    const nameOf = (el) => {
-      const aria = el.getAttribute('aria-label');
-      if (aria) return aria.trim();
-      const by = el.getAttribute('aria-labelledby');
-      if (by) { const t = by.split(/\s+/).map((id) => text(document.getElementById(id))).join(' ').trim(); if (t) return t; }
-      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)) {
-        const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
-        if (lab) return text(lab);
-        if (['submit', 'button', 'reset'].includes(el.type)) return el.value || '';
-        return el.getAttribute('placeholder') || el.getAttribute('title') || '';
-      }
-      return text(el) || el.getAttribute('title') || el.querySelector('img[alt]')?.getAttribute('alt') || '';
+
+    // Accessible name, matching Playwright's getByRole({ name }) computation closely enough that a name copied from
+    // inventory.json resolves: every non-inline child (block, inline-block, inline-flex, flex…) and <br> is padded with
+    // spaces, so <span class="count">2</span><span class="label">Danger</span> as badges reads "2 Danger", never "2Danger".
+    // Visually-hidden (sr-only / clipped) text IS part of the name; only display:none, visibility:hidden, [hidden],
+    // aria-hidden="true" and non-rendered tags are skipped.
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT']);
+    const hiddenForName = (el) => {
+      if (SKIP_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+      const cs = getComputedStyle(el);
+      return cs.display === 'none' || cs.visibility === 'hidden';
     };
+    const cssContent = (el, which) => {
+      const c = getComputedStyle(el, which).content;
+      const m = c && c.match(/^"([\s\S]*)"$/);
+      return m ? m[1] : '';
+    };
+    const textAlt = (node, depth, allowHidden) => {
+      if (depth > 40) return '';
+      if (node.nodeType === 3) return node.data;
+      if (node.nodeType !== 1) return '';
+      const el = node;
+      if (!allowHidden && hiddenForName(el)) return '';
+      let out;
+      const aria = el.getAttribute('aria-label');
+      if (aria && aria.trim()) out = aria;
+      else if (el.tagName === 'IMG' || (el.tagName === 'INPUT' && el.type === 'image') || el.tagName === 'AREA') out = el.getAttribute('alt') || '';
+      else if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') out = el.value || '';
+      else if (el.tagName === 'SELECT') out = [...el.selectedOptions].map((o) => o.textContent).join(' ');
+      else out = cssContent(el, '::before') + [...el.childNodes].map((c) => textAlt(c, depth + 1, false)).join('') + cssContent(el, '::after');
+      const display = getComputedStyle(el).display;
+      return display !== 'inline' || el.tagName === 'BR' ? ` ${out} ` : out;
+    };
+    const fromContent = (el) => norm(cssContent(el, '::before') + [...el.childNodes].map((c) => textAlt(c, 1, false)).join('') + cssContent(el, '::after'));
+    const byIds = (ids) => norm(ids.split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean).map((n) => textAlt(n, 1, true)).join(' '));
+    const nameOf = (el) => {
+      const by = el.getAttribute('aria-labelledby');
+      if (by) { const t = byIds(by); if (t) return t; }
+      const aria = norm(el.getAttribute('aria-label'));
+      if (aria) return aria;
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)) {
+        if (['submit', 'button', 'reset'].includes(el.type)) return norm(el.value) || (el.type === 'submit' ? 'Submit' : el.type === 'reset' ? 'Reset' : '');
+        if (el.type === 'image') return norm(el.getAttribute('alt')) || 'Submit';
+        const labels = el.labels ? [...el.labels] : [];
+        if (labels.length) {
+          const t = norm(labels.map((l) => [...l.childNodes].map((c) => (c === el ? '' : textAlt(c, 1, false))).join('')).join(' '));
+          if (t) return t;
+        }
+        return norm(el.getAttribute('title')) || norm(el.getAttribute('placeholder'));
+      }
+      if (el.tagName === 'IMG') return norm(el.getAttribute('alt')) || norm(el.getAttribute('title'));
+      return fromContent(el) || norm(el.getAttribute('title'));
+    };
+
+    // Landmark-ish scopes a story can use as `within`: role + accessible name (or a unique unnamed main/banner/contentinfo).
+    const SCOPE_SEL = 'nav, aside, main, header, footer, form, section, dialog, [role]';
+    const SCOPE_ROLES = new Set(['navigation', 'complementary', 'main', 'banner', 'contentinfo', 'form', 'region', 'search', 'dialog', 'alertdialog', 'toolbar', 'group', 'tablist', 'menu', 'menubar', 'listbox', 'radiogroup', 'tabpanel']);
+    const sectioning = (el) => !!el.parentElement?.closest('article, aside, main, nav, section');
+    const scopeRole = (el) => {
+      const r = el.getAttribute('role');
+      if (r) return r.split(/\s+/)[0];
+      const t = el.tagName;
+      if (t === 'NAV') return 'navigation';
+      if (t === 'ASIDE') return 'complementary';
+      if (t === 'MAIN') return 'main';
+      if (t === 'DIALOG') return 'dialog';
+      if (t === 'HEADER') return sectioning(el) ? null : 'banner';
+      if (t === 'FOOTER') return sectioning(el) ? null : 'contentinfo';
+      if (t === 'FORM') return 'form';
+      if (t === 'SECTION') return 'region';
+      return null;
+    };
+    const scopeName = (el) => {
+      const by = el.getAttribute('aria-labelledby');
+      if (by) { const t = byIds(by); if (t) return t; }
+      return norm(el.getAttribute('aria-label'));
+    };
+    const scopeCache = new Map();
+    const scopeOf = (el) => {
+      if (scopeCache.has(el)) return scopeCache.get(el);
+      const role = scopeRole(el);
+      let res = null;
+      if (role && SCOPE_ROLES.has(role)) {
+        const name = scopeName(el);
+        if (name || ['main', 'banner', 'contentinfo'].includes(role)) res = { el, role, name };
+      }
+      scopeCache.set(el, res);
+      return res;
+    };
+    const allScopes = () => [...document.querySelectorAll(SCOPE_SEL)].map(scopeOf).filter(Boolean);
+
     const tokens = (el) => String(el.className?.baseVal ?? el.className ?? '').split(/\s+/).filter((c) => c && !/[:[\]/]/.test(c));
     const pattern = (el) => tokens(el).filter((c) => !STATE_CLASS.test(c)).map((c) => c.replace(/\d+/g, '#')).slice(0, 3).join('.');
     const selectorOf = (el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + tokens(el).slice(0, 2).map((c) => '.' + c).join('');
     const visible = (el) => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
 
-    const classes = new Map();
+    const all = [];
     let total = 0;
     for (const el of document.querySelectorAll(SEL)) {
       if (total >= 600) break;
       if (!visible(el)) continue;
       total++;
-      const role = el.getAttribute('role') || implicitRole(el);
-      const name = nameOf(el).slice(0, 80);
+      all.push({ el, role: el.getAttribute('role') || implicitRole(el), name: nameOf(el).slice(0, 80) });
+    }
+
+    // Playwright semantics: name matches case-insensitive substring by default, exact (case-sensitive) with exact: true.
+    const lc = (s) => s.toLowerCase();
+    const matches = (o, role, name, exact) => o.role === role && (exact ? o.name === name : lc(o.name).includes(lc(name)));
+    const countIn = (role, name, exact, scopeEl) => all.reduce((n, o) => n + (matches(o, role, name, exact) && (!scopeEl || scopeEl.contains(o.el)) ? 1 : 0), 0);
+    let scopes = null;
+    const scopeUnique = (s) => (scopes ||= allScopes()).filter((x) => x.role === s.role && (s.name ? lc(x.name).includes(lc(s.name)) : true)).length === 1;
+    const locatorFor = (o) => {
+      // No ARIA role Playwright can query (<summary>, [tabindex] divs): fall back to exact visible text.
+      if (o.role === 'generic') return { locator: o.name ? { text: o.name, exact: true } : { role: 'generic', unresolved: true }, ambiguous: 0 };
+      const base = { role: o.role, name: o.name };
+      const loose = countIn(o.role, o.name, false);
+      if (loose <= 1) return { locator: base, ambiguous: 0 };
+      if (countIn(o.role, o.name, true) === 1) return { locator: { ...base, exact: true }, ambiguous: loose };
+      for (let n = o.el.parentElement; n && n !== document.documentElement; n = n.parentElement) {
+        const s = scopeOf(n);
+        if (!s || !scopeUnique(s)) continue;
+        const within = { role: s.role, ...(s.name ? { name: s.name } : {}) };
+        if (countIn(o.role, o.name, false, n) === 1) return { locator: { ...base, within }, ambiguous: loose };
+        if (countIn(o.role, o.name, true, n) === 1) return { locator: { ...base, exact: true, within }, ambiguous: loose };
+      }
+      return { locator: { ...base, unresolved: true }, ambiguous: loose };
+    };
+
+    const classes = new Map();
+    for (const o of all) {
+      const { el, role, name } = o;
       const pressed = el.getAttribute('aria-pressed');
       const href = el.getAttribute('href') || '';
       let excluded = null;
@@ -500,16 +572,19 @@ export async function collectInventory(page) {
       const parentSig = parent ? parent.tagName.toLowerCase() + (pattern(parent) ? '.' + pattern(parent) : '') : '';
       const key = [landmark, parentSig, role, pattern(el), excluded ? 'EXCLUDED' : ''].join('|');
       const r = el.getBoundingClientRect();
+      const { locator, ambiguous } = locatorFor(o);
+      const amb = ambiguous > 1 ? { ambiguous } : {};
       const member = { name, state, selector: selectorOf(el), box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } };
       if (!classes.has(key)) classes.set(key, { role, landmark, signature: `${landmark} > ${parentSig} > ${role}${pattern(el) ? '.' + pattern(el) : ''}`, count: 0, states: {}, representatives: [], members: [], ...(excluded ? { excluded } : {}) });
       const c = classes.get(key);
       c.count++;
       c.states[state] = (c.states[state] || 0) + 1;
-      if (!c.representatives.some((m) => m.state === state)) c.representatives.push({ ...member, locator: { role, name } });
-      if (c.members.length < 50) c.members.push({ name, state });
+      if (!c.representatives.some((m) => m.state === state)) c.representatives.push({ ...member, ...amb, locator });
+      if (c.members.length < 50) c.members.push({ name, state, ...amb, ...(ambiguous > 1 ? { locator } : {}) });
     }
     const list = [...classes.values()].slice(0, 200).map((c, i) => ({ id: `C${i + 1}`, ...c }));
-    return { controls: total, classes: list };
+    const ambiguousNames = all.filter((o) => countIn(o.role, o.name, false) > 1).length;
+    return { controls: total, ambiguousControls: ambiguousNames, classes: list };
   }, { nameSrc: DESTRUCTIVE_NAME_SRC, hrefSrc: DESTRUCTIVE_HREF_SRC, toggleRoles: TOGGLE_ROLES });
 }
 
@@ -634,7 +709,7 @@ async function runCdpContrastAudit(cdp, fallbackBg, maxPixelChecks = 60) {
 }
 
 // ---------------------------------------------------------------------------
-// Focus obscuration (WCAG 2.4.11/2.4.12) — 7x7 hit-test grid per Tab stop
+// Focus obscuration (WCAG 2.4.11 AA hidden / 2.4.12 AAA partial) — 7x7 hit-test grid per Tab stop
 // ---------------------------------------------------------------------------
 async function runFocusObscurationProbe(page, maxTabs = 40) {
   const obscured = [];
@@ -679,7 +754,9 @@ async function runFocusObscurationProbe(page, maxTabs = 40) {
     }, step + 1);
     if (!result || seen.has(result.uid)) break; // wrapped around
     seen.add(result.uid);
-    if (!result.skip && result.frac > 0.2) obscured.push({ element: result.label, occludedPct: Math.round(result.frac * 100), coveredBy: result.coveredBy });
+    // level 'hidden' (every one of the 49 hit-test points covered) fails WCAG 2.4.11 AA (P0);
+    // 'partial' (some covered) fails only 2.4.12 AAA (P2). score-evidence.mjs maps the levels.
+    if (!result.skip && result.frac > 0) obscured.push({ element: result.label, occludedPct: Math.round(result.frac * 100), level: result.frac >= 1 ? 'hidden' : 'partial', coveredBy: result.coveredBy });
   }
   return obscured;
 }
@@ -764,7 +841,7 @@ async function main() {
     console.error(`[probe-matrix] WARN: ${redactUrl(targetUrl)} is NON-LOCAL (${target.reason}). Running read-only probes only; ` +
       'RTL/i18n mutation and mocked empty/500 states are SKIPPED. Re-run with --allow-non-local only if the user explicitly consented.');
   }
-  const report = { url: targetUrl, timestamp: new Date().toISOString(), safety, toolStatus: {}, viewports: {}, states: {} };
+  const report = { url: targetUrl, timestamp: new Date().toISOString(), clock: clockLabel(clock.iso), safety, toolStatus: {}, viewports: {}, states: {} };
   const layoutBoxes = {}; // → boxes.json (kept out of probe.json so agents can read probe.json cheaply)
   const inventory = {};   // → inventory.json (equivalence classes for smoke-spec.mjs)
   const status = (key, value, reason) => { report.toolStatus[key] = reason ? `${value} (${reason})` : value; };
@@ -773,7 +850,7 @@ async function main() {
     for (const vp of VIEWPORTS) {
       const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, isMobile: vp.isMobile, hasTouch: vp.isMobile, serviceWorkers: 'block' });
       const page = await context.newPage();
-      await page.clock.setFixedTime(new Date('2026-01-15T12:00:00Z'));
+      await applyClock(context, clock.iso);
       const consoleErrors = []; const pageErrors = [];
       page.on('pageerror', (err) => pageErrors.push(err.message));
       page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
@@ -792,6 +869,7 @@ async function main() {
       // 2) Read-only checks.
       const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze();
       const invariants = await runLayoutInvariants(page, vp);
+      invariants.defects.push(...(await runPageChecks(page, { checks: REST_CHECKS })).defects);
       if (vp.name === 'desktop' || vp.name === 'mobile') inventory[vp.name] = await collectInventory(page);
       const docBg = parseRgb(await page.evaluate(() => {
         const b = getComputedStyle(document.body).backgroundColor;
@@ -854,6 +932,7 @@ async function main() {
         continue;
       }
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+      await applyClock(context, clock.iso);
       const page = await context.newPage();
       const pageErrors = [];
       let routeHits = 0;
@@ -891,7 +970,8 @@ async function main() {
   status('axe', axeFails ? 'FAIL' : 'PASS', axeFails ? `${axeFails} violation(s)` : undefined);
   const pixel = vps.reduce((n, v) => n + (v.contrast.unverified || 0), 0);
   status('contrast', vps.some((v) => v.contrast.wcagFail || v.contrast.apcaFail) ? 'FAIL' : pixel ? 'INCONCLUSIVE' : 'PASS', pixel ? `${pixel} sample(s) unverifiable` : undefined);
-  status('focusObscured', vps.some((v) => v.focusObscured.length) ? 'FAIL' : 'PASS');
+  const focusLevels = [...new Set(vps.flatMap((v) => v.focusObscured.map((o) => o.level)))].sort();
+  status('focusObscured', focusLevels.length ? 'FAIL' : 'PASS', focusLevels.length ? focusLevels.map((l) => (l === 'hidden' ? 'hidden: WCAG 2.4.11 AA' : 'partial: WCAG 2.4.12 AAA')).join(', ') : undefined);
 
   const fullPath = path.join(outDir, 'probe.json');
   await fs.writeFile(fullPath, JSON.stringify(redactDeep(report), null, 2));
@@ -902,8 +982,8 @@ async function main() {
     focusObscured: v.focusObscured.length, pageErrors: v.pageErrors.length,
   }]));
   const states = Object.fromEntries(Object.entries(report.states).map(([k, s]) => [k, { routeHits: s.routeHits, defects: s.defects.map((d) => d.id) }]));
-  const inv = Object.fromEntries(Object.entries(inventory).map(([k, v]) => [k, { controls: v.controls, classes: v.classes.length, excluded: v.classes.filter((c) => c.excluded).length }]));
-  console.log(JSON.stringify(redactDeep({ probeFile: fullPath, screenshotsDir: outDir, safety, toolStatus: report.toolStatus, inventory: inv, viewports: compact, states }), null, 2));
+  const inv = Object.fromEntries(Object.entries(inventory).map(([k, v]) => [k, { controls: v.controls, classes: v.classes.length, excluded: v.classes.filter((c) => c.excluded).length, ambiguous: v.ambiguousControls }]));
+  console.log(JSON.stringify(redactDeep({ probeFile: fullPath, screenshotsDir: outDir, clock: report.clock, safety, toolStatus: report.toolStatus, inventory: inv, viewports: compact, states }), null, 2));
 }
 
 if (IS_MAIN) main().catch((err) => { console.error(err); process.exit(1); });

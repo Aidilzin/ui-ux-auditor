@@ -9,11 +9,17 @@
  * Hook mode is inert without an active audit session (unless --always), scans only the edited
  * file, and reports only findings that are NOT already in .audit/artifacts/baseline/static.json.
  * Exit 2 only on a *new* P0.
+ *
+ * SLOP-RAW-COLOR ignores black/white literals inside CSS mask declarations (mask, mask-image, -webkit-mask*, mask-border,
+ * JSX maskImage/WebkitMaskImage, Tailwind [mask-image:…]): mask colours only carry alpha, so #000/#fff there are not palette.
+ * Waivers: findings matching `.audit-ignore.json` (lib/waivers.mjs, never P0) stay in the report with `waived: "<reason>"`,
+ * but do not count, do not set the exit code and are not reported by the hook; score-evidence.mjs turns them into DEFERRED.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PATHS, isSessionActive, projectRoot, readJson, readStdinJson } from './lib/session.mjs';
+import { findWaiver, loadWaivers } from './lib/waivers.mjs';
 
 const EXTENSIONS = new Set(['.tsx', '.jsx', '.ts', '.js', '.mjs', '.css', '.scss', '.vue', '.svelte', '.html', '.astro', '.mdx']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', '.svelte-kit', '.output', 'coverage', '.audit']);
@@ -121,19 +127,79 @@ function isHexFalsePositive(text, index, match) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Mask declarations: black/white there is an alpha channel, not a palette colour.
+// ---------------------------------------------------------------------------
+const MASK_DECL_RE = /(?<![\w$-])(['"]?)(?:-webkit-|Webkit|webkit|Moz)?[mM]ask(?:-image|Image|-border(?:-source)?|BorderSource)?\1\s*:\s*/g;
+const MASK_BW_RE = /#(?:000(?:0|000(?:[0-9a-f]{2})?)?|fff(?:f|fff(?:[0-9a-f]{2})?)?)(?![0-9a-f])|\brgba?\(\s*(?:0\s*[, ]\s*0\s*[, ]\s*0|255\s*[, ]\s*255\s*[, ]\s*255)\s*(?:[,/]\s*[\d.]+%?\s*)?\)/gi;
+
+/**
+ * Character spans of mask declaration values on one code line. `state` carries an unterminated declaration across
+ * lines: { mode: 'css', depth } ends at `;`, `}` or `]` outside parentheses; { mode: 'js', quote } ends at the
+ * closing quote of a quoted (JSX/style-object) value.
+ * @returns {{ spans: Array<[number, number]>, state: object|null }}
+ */
+export function maskSpans(code, state = null) {
+  const spans = [];
+  let i = 0;
+  const scan = (start, st) => {
+    let depth = st.depth || 0;
+    for (let j = start; j < code.length; j++) {
+      const c = code[j];
+      if (st.mode === 'js') { if (c === st.quote && code[j - 1] !== '\\') return { end: j, state: null }; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (c === ';' || c === '}' || c === ']')) return { end: j, state: null };
+    }
+    return { end: code.length, state: { ...st, depth } };
+  };
+  if (state) {
+    const r = scan(0, state);
+    spans.push([0, r.end]);
+    if (r.state) return { spans, state: r.state };
+    i = r.end;
+  }
+  MASK_DECL_RE.lastIndex = i;
+  for (let m; (m = MASK_DECL_RE.exec(code));) {
+    const valueStart = m.index + m[0].length;
+    const q = code[valueStart];
+    const st = q === '"' || q === "'" || q === '`' ? { mode: 'js', quote: q } : { mode: 'css', depth: 0 };
+    const r = scan(st.mode === 'js' ? valueStart + 1 : valueStart, st);
+    spans.push([valueStart, r.end]);
+    if (r.state) return { spans, state: r.state };
+    MASK_DECL_RE.lastIndex = Math.max(r.end, valueStart + 1);
+  }
+  return { spans, state: null };
+}
+
+/** Blank out (same length) black/white literals inside the given spans. */
+export function exemptMaskColors(code, spans) {
+  if (!spans.length) return code;
+  let out = code;
+  for (const [a, b] of spans) {
+    const part = out.slice(a, b).replace(MASK_BW_RE, (m) => ' '.repeat(m.length));
+    out = out.slice(0, a) + part + out.slice(b);
+  }
+  return out;
+}
+
 export function scanContent(content, relFile) {
   const findings = [];
   const lines = content.split(/\r?\n/);
   const isTokenFile = TOKEN_FILE_RE.test(path.basename(relFile));
   const codeLines = [];
   let inBlock = false;
+  let maskState = null;
   for (const line of lines) {
     const r = stripLine(line, inBlock);
     inBlock = r.inBlock;
+    const m = maskSpans(r.code, maskState);
+    maskState = m.state;
+    r.colorCode = exemptMaskColors(r.code, m.spans);
     codeLines.push(r);
   }
 
-  codeLines.forEach(({ code, comment }, idx) => {
+  codeLines.forEach(({ code, comment, colorCode }, idx) => {
     const push = (rule) => findings.push({
       id: rule.id, severity: rule.severity, weight: rule.weight,
       file: relFile, line: idx + 1, location: `${relFile}:${idx + 1}`,
@@ -151,7 +217,7 @@ export function scanContent(content, relFile) {
     }
     for (const rule of RULES) {
       if (rule.skipTokenFiles && isTokenFile) continue;
-      let target = rule.scanComments ? `${code} ${comment}` : code;
+      let target = rule.scanComments ? `${code} ${comment}` : rule.id === 'SLOP-RAW-COLOR' ? colorCode : code;
       if (rule.preprocess) target = rule.preprocess(target);
       rule.regex.lastIndex = 0;
       let hit = false;
@@ -198,7 +264,8 @@ async function runHook(always) {
 
   const baseline = await readJson(path.join(PATHS.baseline, 'static.json'));
   const known = new Set((baseline?.findings || []).map(baselineKey));
-  const fresh = scanContent(content, relPath(file)).filter((f) => !known.has(baselineKey(f)));
+  const { waivers } = await loadWaivers();
+  const fresh = scanContent(content, relPath(file)).filter((f) => !known.has(baselineKey(f)) && !findWaiver(waivers, f));
   if (!fresh.length) process.exit(0);
 
   const lines = fresh.slice(0, 8).map((f) => ` - [${f.severity}] ${f.location} (${f.id}): ${f.detail}`);
@@ -242,18 +309,28 @@ async function main() {
     }
   }
 
+  // Waivers (.audit-ignore.json): marked, kept for transparency, excluded from counts and the exit code.
+  const { waivers, invalid } = await loadWaivers();
+  for (const f of findings) {
+    const w = findWaiver(waivers, f);
+    if (w) f.waived = w.reason;
+  }
+  const active = findings.filter((f) => !f.waived);
   const counts = { P0: 0, P1: 0, P2: 0 };
-  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
-  const output = { scannedFiles: files.length, totalFindings: findings.length, counts, findings };
+  for (const f of active) counts[f.severity] = (counts[f.severity] || 0) + 1;
+  const waivedCount = findings.length - active.length;
+  const output = { scannedFiles: files.length, totalFindings: active.length, counts, ...(waivedCount ? { waived: waivedCount } : {}),
+    ...(invalid.length ? { invalidWaivers: invalid } : {}), findings };
   if (jsonOut) {
     await fs.mkdir(path.dirname(jsonOut), { recursive: true });
     await fs.writeFile(jsonOut, JSON.stringify(output, null, 2));
     // Compact stdout when the full report is on disk.
-    console.log(JSON.stringify({ staticFile: jsonOut, scannedFiles: files.length, counts, sample: findings.slice(0, 5).map((f) => `${f.id} ${f.location}`) }, null, 2));
+    console.log(JSON.stringify({ staticFile: jsonOut, scannedFiles: files.length, counts, ...(waivedCount ? { waived: waivedCount } : {}),
+      ...(invalid.length ? { invalidWaivers: invalid } : {}), sample: active.slice(0, 5).map((f) => `${f.id} ${f.location}`) }, null, 2));
   } else {
     console.log(JSON.stringify(output, null, 2));
   }
-  process.exit(findings.some((f) => f.severity === 'P0') ? 2 : 0);
+  process.exit(active.some((f) => f.severity === 'P0') ? 2 : 0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

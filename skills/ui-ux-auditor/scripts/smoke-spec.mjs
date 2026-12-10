@@ -9,7 +9,15 @@
  *                                               Writes .audit/artifacts/latest/stories-run.json; read-back failures
  *                                               become FLOW-READBACK (P1) in score-evidence.mjs.
  *   node scripts/smoke-spec.mjs --emit          ...and write a Playwright spec where only Playwright collects it.
- *   Options: --stories <file>  --inventory <file>  --out <spec path>
+ *   Options: --stories <file>  --inventory <file>  --out <spec path>  --clock <iso>
+ *
+ * Clock: real time by default; `--clock <iso>` freezes Date in --run and in the emitted spec (same flag as probe-matrix.mjs).
+ * --run also measures, per story (all report-only evidence for score-evidence.mjs):
+ *   - `capture` checkpoints → .audit/artifacts/latest/checkpoints/<story>-<name>.png (+ -panel.png) with
+ *     TYP-CLIP / LAY-COLLIDE / IA-BURIED-SIBLINGS run on the OPEN state;
+ *   - LAY-SHIFT-ON-TOGGLE (a toggle inside an open panel moves the panel ≥ 16px or makes it collide with chrome);
+ *   - LAY-LOCALE-WRAP (after <html lang> changes, or a step tagged "locale": true, a 1-row bar wraps or strands a divider);
+ *   - PERF-INTERACTION (worst UI-triggered Long Animation Frame per story: > 300ms P1, 150–300ms P2).
  *
  * Stories format and step vocabulary: references/06-story-flows.md.
  * Coverage (X/Y unique interactive patterns) is report-only; it never blocks preflight --end.
@@ -22,8 +30,13 @@ import { pathToFileURL } from 'node:url';
 import { PATHS, SKILL_DIR, auditPath, exists, projectRoot, readJson, readSession } from './lib/session.mjs';
 import { classifyTarget, redactUrl } from './lib/target.mjs';
 import { DESTRUCTIVE_HREF_SRC, DESTRUCTIVE_NAME_SRC, EXCLUDED_LABEL, TOGGLE_ROLES, destructiveReason } from './lib/safety.mjs';
+import { applyClock, clockLabel, parseClock } from './lib/clock.mjs';
+import { CHECKPOINT_CHECKS, pageMode, panelShift, perfSeverity, runPageChecks } from './lib/page-checks.mjs';
+import { redactText } from './lib/target.mjs';
 
-export const ACTIONS = ['goto', 'click', 'fill', 'press', 'toggle', 'open', 'dismiss', 'expect', 'expectUrl', 'back', 'ariaSnapshot'];
+export const ACTIONS = ['goto', 'click', 'fill', 'press', 'toggle', 'open', 'dismiss', 'expect', 'expectUrl', 'back', 'ariaSnapshot', 'capture'];
+const INTERACTIVE = ['click', 'fill', 'press', 'toggle', 'open', 'dismiss'];
+const CAPTURE_NAME = /^[A-Za-z0-9_-]{1,60}$/;
 const TARGET_KEYS = ['role', 'label', 'text', 'testId', 'placeholder', 'css'];
 const TOGGLE_ATTRS = ['aria-pressed', 'aria-checked', 'aria-expanded', 'aria-selected'];
 const VIEWPORTS = {
@@ -39,7 +52,9 @@ const targetOf = (step) => {
   if (a === 'press' || a === 'dismiss') return typeof step.target === 'object' ? step.target : typeof step[a] === 'object' ? step[a] : null;
   return null;
 };
-const describeTarget = (t) => (t ? (t.role ? `${t.role} "${t.name ?? ''}"` : Object.entries(t).filter(([k]) => k !== 'exact').map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')) : '(page)');
+const describeTarget = (t) => (t ? (t.role ? `${t.role} "${t.name ?? ''}"` : Object.entries(t).filter(([k]) => k !== 'exact' && k !== 'within').map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')) +
+  (t.within ? ` within ${describeTarget(t.within)}` : '') : '(page)');
+const isTarget = (t) => !!t && typeof t === 'object' && TARGET_KEYS.some((k) => k in t) && (t.within === undefined || isTarget(t.within));
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 const targetName = (t) => t?.name ?? t?.label ?? t?.text ?? t?.placeholder ?? '';
 
@@ -57,6 +72,7 @@ export function validateStories(doc, inventory) {
     ids.add(s.id);
     if (s.viewport && !VIEWPORTS[s.viewport]) errors.push(`story ${sid}: viewport must be desktop or mobile`);
     if (!Array.isArray(s.steps) || !s.steps.length) { errors.push(`story ${sid}: needs a non-empty "steps" array`); continue; }
+    const captures = new Set();
     for (const [i, step] of s.steps.entries()) {
       const where = `story ${sid} step ${i + 1}`;
       const acts = actionOf(step);
@@ -65,6 +81,16 @@ export function validateStories(doc, inventory) {
       const t = targetOf(step);
       if (['click', 'fill', 'toggle', 'open', 'expect', 'ariaSnapshot'].includes(a)) {
         if (!t || typeof t !== 'object' || !TARGET_KEYS.some((k) => k in t)) { errors.push(`${where}: ${a} needs a target with one of ${TARGET_KEYS.join('|')}`); continue; }
+      }
+      for (const [k, v] of [['target', t], ['dialog', step.dialog], ['panel', step.panel]]) {
+        if (v && typeof v === 'object' && v.within !== undefined && !isTarget(v.within)) errors.push(`${where}: ${k}.within must be a target with one of ${TARGET_KEYS.join('|')}`);
+      }
+      if (step.locale !== undefined && typeof step.locale !== 'boolean') errors.push(`${where}: "locale" must be true or false`);
+      if (a === 'capture') {
+        if (typeof step.capture !== 'string' || !CAPTURE_NAME.test(step.capture)) errors.push(`${where}: capture needs a name of 1–60 letters, digits, "-" or "_"`);
+        else if (captures.has(step.capture)) errors.push(`${where}: duplicate capture name "${step.capture}" in story ${sid}`);
+        else captures.add(step.capture);
+        if (step.panel !== undefined && !isTarget(step.panel)) errors.push(`${where}: capture "panel" must be a target with one of ${TARGET_KEYS.join('|')}`);
       }
       if (a === 'fill' && typeof step.value !== 'string') errors.push(`${where}: fill needs a string "value" (read back after filling)`);
       if (a === 'toggle' && step.attr && !TOGGLE_ATTRS.includes(step.attr)) errors.push(`${where}: toggle attr must be one of ${TOGGLE_ATTRS.join('|')}`);
@@ -77,9 +103,27 @@ export function validateStories(doc, inventory) {
         if (reason || invExcluded) errors.push(`${where}: ${describeTarget(t)} is ${EXCLUDED_LABEL} (${reason || invExcluded.cls.excluded})`);
         else if (inventory && !inv.length && a !== 'press' && !t.css && !t.testId) warnings.push(`${where}: ${describeTarget(t)} not in the probe inventory (fine if it only appears after an interaction)`);
       }
+      const amb = t && !t.within && !t.css && !t.testId ? ambiguityHint(t, inventory) : null;
+      if (amb) warnings.push(`${where}: ${describeTarget(t)} is ambiguous (${amb.count} controls share this accessible name under Playwright's substring match); use the inventory locator ${JSON.stringify(amb.locator)}`);
     }
   }
   return { errors, warnings };
+}
+
+/**
+ * Inventory says a target's name is shared (getByRole/getByText would hit several controls) and the target does not
+ * already carry the disambiguation the inventory computed (exact and/or within). Returns { count, locator } or null.
+ */
+export function ambiguityHint(t, inventory) {
+  const name = norm(targetName(t));
+  if (!name) return null;
+  for (const hit of matchMembers(t, inventory)) {
+    const m = hit.member;
+    if (!(m.ambiguous > 1) || norm(m.name) !== name || !m.locator) continue;
+    if (t.role && !m.locator.within && !m.locator.unresolved && t.exact) continue; // already exact, which is enough
+    return { count: m.ambiguous, locator: m.locator };
+  }
+  return null;
 }
 
 /** Inventory members a target refers to (role + accessible name, or label/text/placeholder = name). */
@@ -207,14 +251,15 @@ export async function runnerCheck(root, runners, specPath, { timeoutMs = 30000 }
 // Spec generation
 // ---------------------------------------------------------------------------
 const q = (v) => JSON.stringify(v);
-function locatorCode(t) {
+function locatorCode(t, base = 'page') {
+  const b = t.within ? locatorCode(t.within, base) : base;
   const opts = (extra) => (extra ? `, ${extra}` : '');
-  if (t.role) return `page.getByRole(${q(t.role)}${t.name !== undefined ? `, { name: ${q(t.name)}${t.exact ? ', exact: true' : ''} }` : ''})`;
-  if (t.label) return `page.getByLabel(${q(t.label)}${opts(t.exact ? '{ exact: true }' : '')})`;
-  if (t.placeholder) return `page.getByPlaceholder(${q(t.placeholder)})`;
-  if (t.testId) return `page.getByTestId(${q(t.testId)})`;
-  if (t.text) return `page.getByText(${q(t.text)}${opts(t.exact ? '{ exact: true }' : '')})`;
-  return `page.locator(${q(t.css)})`;
+  if (t.role) return `${b}.getByRole(${q(t.role)}${t.name !== undefined ? `, { name: ${q(t.name)}${t.exact ? ', exact: true' : ''} }` : ''})`;
+  if (t.label) return `${b}.getByLabel(${q(t.label)}${opts(t.exact ? '{ exact: true }' : '')})`;
+  if (t.placeholder) return `${b}.getByPlaceholder(${q(t.placeholder)})`;
+  if (t.testId) return `${b}.getByTestId(${q(t.testId)})`;
+  if (t.text) return `${b}.getByText(${q(t.text)}${opts(t.exact ? '{ exact: true }' : '')})`;
+  return `${b}.locator(${q(t.css)})`;
 }
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
@@ -239,7 +284,9 @@ export function stepCode(step, n) {
     case 'dismiss': {
       const D = locatorCode(step.dialog || { role: 'dialog' });
       const act = typeof step.dismiss === 'object' ? `await (await safe(${locatorCode(step.dismiss)})).click();` : `await page.keyboard.press(${q(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape')});`;
-      return [act, `await expect(${D}).toBeHidden(); // read-back`, `await expect(trigger).toBeFocused(); // focus returned to the trigger`];
+      return [act, `await expect(${D}).toBeHidden(); // read-back`,
+        `await expect(trigger, 'the open trigger was unmounted, so focus cannot return to it').toBeAttached({ timeout: 1000 }); // trigger still mounted`,
+        `await expect(trigger).toBeFocused(); // focus returned to the trigger`];
     }
     case 'expect': {
       if ('visible' in step) return [`await expect(${L}).${step.visible ? 'toBeVisible' : 'toBeHidden'}();`];
@@ -252,11 +299,12 @@ export function stepCode(step, n) {
     case 'expectUrl': return [`await expect(page).toHaveURL(/${escapeRe(step.expectUrl)}/);`];
     case 'back': return [`await page.goBack();`];
     case 'ariaSnapshot': return [`await expect(${L}).toMatchAriaSnapshot(${q(step.snapshot || '')});`];
+    case 'capture': return [`// checkpoint ${q(step.capture)}: captured and layout-checked by smoke-spec.mjs --run (checkpoints/), not asserted here`];
     default: return [`// unsupported step ${q(step)}`];
   }
 }
 
-export function specSource(doc, { baseUrl, coverage, excluded }) {
+export function specSource(doc, { baseUrl, coverage, excluded, clock = null }) {
   const head = [
     '// Generated by ui-ux-auditor scripts/smoke-spec.mjs from .audit/stories.json. Regenerate instead of hand-editing.',
     `// Coverage: ${coverage.covered}/${coverage.total} unique interactive patterns (${coverage.excluded} excluded for safety).`,
@@ -284,6 +332,7 @@ export function specSource(doc, { baseUrl, coverage, excluded }) {
     const stories = (doc.stories || []).filter((s) => (s.viewport || 'desktop') === vp);
     if (!stories.length) continue;
     body.push(`test.describe(${q(`ui-audit smoke (${vp})`)}, () => {`, `  test.use(${JSON.stringify(VIEWPORTS[vp])});`);
+    if (clock) body.push(`  test.beforeEach(async ({ page }) => { await page.clock.setFixedTime(new Date(${q(clock)})); }); // --clock parity with probe-matrix/--run`);
     for (const s of stories) {
       body.push('', `  test(${q(`${s.id}: ${s.title || ''}`.trim())}, async ({ page }) => {`);
       const usesTrigger = s.steps.some((st) => 'open' in st);
@@ -293,7 +342,7 @@ export function specSource(doc, { baseUrl, coverage, excluded }) {
       s.steps.forEach((st, i) => {
         if ('open' in st) opened = true;
         stepCode(st, i + 1)
-          .filter((line) => opened || !line.includes('toBeFocused(); // focus returned'))
+          .filter((line) => opened || !/\/\/ (focus returned|trigger still mounted)/.test(line))
           .forEach((line) => body.push(`    ${line.replace(/^const trigger = /, usesTrigger ? 'trigger = ' : 'const trigger = ')}`));
       });
       body.push('  });');
@@ -317,12 +366,13 @@ async function poll(fn, { timeout = 3000, interval = 100 } = {}) {
   }
 }
 function locate(page, t) {
-  if (t.role) return page.getByRole(t.role, t.name !== undefined ? { name: t.name, exact: !!t.exact } : {});
-  if (t.label) return page.getByLabel(t.label, { exact: !!t.exact });
-  if (t.placeholder) return page.getByPlaceholder(t.placeholder);
-  if (t.testId) return page.getByTestId(t.testId);
-  if (t.text) return page.getByText(t.text, { exact: !!t.exact });
-  return page.locator(t.css);
+  const b = t.within ? locate(page, t.within) : page;
+  if (t.role) return b.getByRole(t.role, t.name !== undefined ? { name: t.name, exact: !!t.exact } : {});
+  if (t.label) return b.getByLabel(t.label, { exact: !!t.exact });
+  if (t.placeholder) return b.getByPlaceholder(t.placeholder);
+  if (t.testId) return b.getByTestId(t.testId);
+  if (t.text) return b.getByText(t.text, { exact: !!t.exact });
+  return b.locator(t.css);
 }
 /** Runtime guard: whatever the story says, never act on a destructive control (covers css/testId targets). */
 async function assertSafe(loc, action) {
@@ -333,89 +383,233 @@ async function assertSafe(loc, action) {
   const reason = destructiveReason({ ...info, pressed: action === 'toggle' ? 'toggle' : info.pressed });
   if (reason) throw Object.assign(new Error(`${EXCLUDED_LABEL}: "${info.name}" (${reason})`), { safety: true });
 }
-const must = (ok, msg) => { if (ok !== true) throw new ReadbackError(`${msg}${typeof ok === 'string' ? ` (${ok})` : ''}`); };
+const must = (ok, msg) => { if (ok !== true) throw new ReadbackError(`${msg}${typeof ok === 'string' ? ` (${ok.split('\n')[0].slice(0, 120)})` : ''}`); };
+const Q = { timeout: 1000 }; // per-call timeout inside polls: a vanished element must not stall a poll for 30s
 
-async function runStep(page, step, ctx) {
+/** LoAF observer installed before any page script (Chrome 123+). window.__auditLoaf = null when unsupported. */
+const LOAF_INIT = `(() => {
+  try {
+    if (!PerformanceObserver.supportedEntryTypes || !PerformanceObserver.supportedEntryTypes.includes('long-animation-frame')) { window.__auditLoaf = null; return; }
+    window.__auditLoaf = [];
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        window.__auditLoaf.push({ startTime: e.startTime, duration: e.duration, firstUIEventTimestamp: e.firstUIEventTimestamp || 0,
+          scripts: (e.scripts || []).map((s) => ({ duration: s.duration, sourceURL: s.sourceURL || '', fn: s.sourceFunctionName || '', invoker: s.invoker || '', invokerType: s.invokerType || '' })) });
+      }
+      if (window.__auditLoaf.length > 400) window.__auditLoaf.splice(0, 200);
+    }).observe({ type: 'long-animation-frame', buffered: true });
+  } catch { window.__auditLoaf = null; }
+})();`;
+
+/** Worst UI-triggered long animation frame that ended at/after t0. Waits 2 rAF + 200ms for LoAF delivery. */
+async function collectLoaf(page, t0) {
+  return page.evaluate(async (since) => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 200));
+    const all = window.__auditLoaf;
+    if (all === null || all === undefined) return { unsupported: true };
+    let worst = null;
+    for (const e of all) {
+      if (!(e.firstUIEventTimestamp > 0) || e.startTime + e.duration < since) continue;
+      if (!worst || e.duration > worst.duration) worst = e;
+    }
+    return { worst };
+  }, t0, { timeout: 5000 }).catch(() => ({ worst: null }));
+}
+function culpritOf(entry) {
+  const s = [...(entry.scripts || [])].sort((a, b) => b.duration - a.duration)[0];
+  if (!s) return '(layout/paint — no script attribution)';
+  const src = s.sourceURL ? s.sourceURL.split(/[?#]/)[0] : '(inline)';
+  return redactText(`${src}${s.fn ? `:${s.fn}` : ''}${s.invoker ? ` (${s.invoker})` : s.invokerType ? ` (${s.invokerType})` : ''}`).slice(0, 160);
+}
+
+const TOGGLEISH = (el) => ['switch', 'checkbox', 'radio', 'menuitemcheckbox', 'menuitemradio'].includes(el.getAttribute('role')) || el.hasAttribute('aria-pressed') ||
+  (el.tagName === 'INPUT' && /^(checkbox|radio)$/i.test(el.type)) || (el.tagName === 'LABEL' && !!el.control && /^(checkbox|radio)$/i.test(el.control.type));
+
+/** LAY-SHIFT-ON-TOGGLE, part 1: tag the open container of a toggle and measure it. */
+async function shiftBefore(page, L, action) {
+  try {
+    const toggle = action === 'toggle' || (await L.evaluate(TOGGLEISH, undefined, Q));
+    if (!toggle) return null;
+    await L.evaluate((el) => el.setAttribute('data-audit-target', '1'), undefined, Q);
+    const panel = await pageMode(page, 'panel-tag');
+    if (!panel) return null;
+    const before = await pageMode(page, 'panel-measure');
+    return before ? { panel, before } : null;
+  } catch { return null; }
+}
+/** LAY-SHIFT-ON-TOGGLE, part 2: settle, re-measure, record a jump ≥ 16px or a new collision with fixed chrome. */
+async function shiftAfter(page, probe, ctx, n) {
+  if (!probe) return;
+  try {
+    await pageMode(page, 'settle');
+    const after = await pageMode(page, 'panel-measure');
+    if (!after) return; // panel closed or re-rendered: nothing comparable
+    const shift = Math.round(panelShift(probe.before.box, after.box));
+    const fresh = after.collisions.filter((c) => !probe.before.collisions.includes(c));
+    if (shift >= 16 || fresh.length) {
+      ctx.checks.push({ id: 'LAY-SHIFT-ON-TOGGLE', severity: 'P2', selector: probe.panel, step: n,
+        detail: `Toggling inside ${probe.panel} ${shift >= 16 ? `moved the panel ${shift}px` : ''}${shift >= 16 && fresh.length ? ' and ' : ''}${fresh.length ? `made it collide with ${fresh.slice(0, 2).join(', ')}` : ''} (story ${ctx.storyId} step ${n})` });
+    }
+  } catch { /* measurement is best-effort; never fails the story */ }
+}
+/** LAY-LOCALE-WRAP: compare bar rows before/after a step that changed <html lang> (or is tagged "locale": true). */
+function localeWrap(before, after, ctx, n, tagged) {
+  if (!before || !after || (before.lang === after.lang && !tagged)) return;
+  for (const b of before.bars) {
+    if (b.rows !== 1) continue;
+    const a = after.bars.find((x) => x.key === b.key) || after.bars.find((x) => x.selector === b.selector);
+    if (!a) continue;
+    const wrapped = a.rows > 1;
+    const stranded = a.stranded > b.stranded;
+    if (!wrapped && !stranded) continue;
+    ctx.checks.push({ id: 'LAY-LOCALE-WRAP', severity: 'P2', selector: b.selector, step: n,
+      detail: `After the locale switch${after.lang !== before.lang ? ` (lang "${before.lang}" → "${after.lang}")` : ''}, ${b.selector} ${wrapped ? `wrapped from 1 row to ${a.rows}` : ''}${wrapped && stranded ? ' and ' : ''}${stranded ? 'left a divider stranded at a row edge' : ''} (story ${ctx.storyId} step ${n})` });
+  }
+}
+
+async function runStep(page, step, ctx, n) {
   const a = actionOf(step)[0];
   const t = targetOf(step);
   const L = t ? locate(page, t) : null;
   const T = { timeout: 5000 };
   switch (a) {
     case 'goto': await page.goto(new URL(step.goto, ctx.baseUrl).href, { waitUntil: 'load', timeout: 30000 }); await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {}); return;
-    case 'click': await assertSafe(L, a); await L.click(T); return;
+    case 'click': {
+      await assertSafe(L, a);
+      const probe = await shiftBefore(page, L, a);
+      await L.click(T);
+      await shiftAfter(page, probe, ctx, n);
+      return;
+    }
     case 'fill': await assertSafe(L, a); await L.fill(step.value, T);
-      must(await poll(async () => (await L.inputValue()) === step.value), `value did not read back as ${JSON.stringify(step.value)} (got ${JSON.stringify(await L.inputValue().catch(() => null))})`); return;
+      must(await poll(async () => (await L.inputValue(Q)) === step.value), `value did not read back as ${JSON.stringify(step.value)} (got ${JSON.stringify(await L.inputValue(Q).catch(() => null))})`); return;
     case 'press': if (step.target) { const P = locate(page, step.target); await assertSafe(P, a); await P.press(step.press, T); } else await page.keyboard.press(step.press); return;
     case 'toggle': {
       const attr = step.attr || 'aria-pressed';
       await assertSafe(L, a);
       const before = await L.getAttribute(attr, T);
       const want = before === 'true' ? 'false' : 'true';
+      const probe = await shiftBefore(page, L, a);
       await L.click(T);
-      must(await poll(async () => (await L.getAttribute(attr)) === want), `${attr} stayed ${JSON.stringify(before)} after click (expected ${want}): silent no-op`); return;
+      await shiftAfter(page, probe, ctx, n);
+      must(await poll(async () => (await L.getAttribute(attr, Q)) === want), `${attr} stayed ${JSON.stringify(before)} after click (expected ${want}): silent no-op`); return;
     }
     case 'open': {
       await assertSafe(L, a);
       await L.click(T);
       ctx.trigger = L;
+      ctx.triggerDesc = describeTarget(t);
       const D = locate(page, step.dialog || { role: 'dialog' });
       must(await poll(() => D.isVisible()), `${describeTarget(step.dialog || { role: 'dialog' })} did not become visible`);
-      must(await poll(() => D.evaluate((d) => d.contains(document.activeElement))), 'focus did not move into the dialog'); return;
+      must(await poll(() => D.evaluate((d) => d.contains(document.activeElement), undefined, Q)), 'focus did not move into the dialog'); return;
     }
     case 'dismiss': {
       const D = locate(page, step.dialog || { role: 'dialog' });
       if (typeof step.dismiss === 'object') { const C = locate(page, step.dismiss); await assertSafe(C, a); await C.click(T); }
       else await page.keyboard.press(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape');
       must(await poll(async () => !(await D.isVisible())), 'dialog still visible after dismiss');
-      if (ctx.trigger) must(await poll(() => ctx.trigger.evaluate((el) => el === document.activeElement)), 'focus did not return to the trigger');
+      if (ctx.trigger) {
+        // Fast-fail: an unmounted trigger can never receive focus; say so (and where focus went) instead of timing out.
+        const mounted = await poll(async () => (await ctx.trigger.count()) > 0, { timeout: 1000 });
+        if (mounted !== true) {
+          const active = await pageMode(page, 'active').catch(() => '(unknown)');
+          throw new ReadbackError(`focus did not return: the open trigger ${ctx.triggerDesc} is no longer in the DOM (unmounted); focus is on ${active}`);
+        }
+        const ok = await poll(() => ctx.trigger.evaluate((el) => el === document.activeElement, undefined, Q));
+        if (ok !== true) {
+          const active = await pageMode(page, 'active').catch(() => '(unknown)');
+          must(ok, `focus did not return to the trigger ${ctx.triggerDesc}; focus is on ${active}`);
+        }
+      }
       return;
     }
     case 'expect': {
       if ('visible' in step) return must(await poll(async () => (await L.isVisible()) === !!step.visible), `expected ${describeTarget(t)} ${step.visible ? 'visible' : 'hidden'}`);
-      if ('value' in step) return must(await poll(async () => (await L.inputValue()) === step.value), `expected value ${JSON.stringify(step.value)}`);
+      if ('value' in step) return must(await poll(async () => (await L.inputValue(Q)) === step.value), `expected value ${JSON.stringify(step.value)}`);
       if ('attr' in step) {
-        for (const [k, v] of Object.entries(step.attr)) must(await poll(async () => (await L.getAttribute(k)) === String(v)), `expected ${k}=${JSON.stringify(String(v))}`);
+        for (const [k, v] of Object.entries(step.attr)) must(await poll(async () => (await L.getAttribute(k, Q)) === String(v)), `expected ${k}=${JSON.stringify(String(v))}`);
         return;
       }
       if ('count' in step) return must(await poll(async () => (await L.count()) === Number(step.count)), `expected ${step.count} match(es) for ${describeTarget(t)} (got ${await L.count()})`);
-      if ('focused' in step) return must(await poll(async () => (await L.evaluate((el) => el === document.activeElement)) === !!step.focused), `expected ${describeTarget(t)} ${step.focused ? '' : 'not '}focused`);
-      return must(await poll(async () => (await L.innerText()).includes(step.text)), `expected text ${JSON.stringify(step.text)}`);
+      if ('focused' in step) return must(await poll(async () => (await L.evaluate((el) => el === document.activeElement, undefined, Q)) === !!step.focused), `expected ${describeTarget(t)} ${step.focused ? '' : 'not '}focused`);
+      return must(await poll(async () => (await L.innerText(Q)).includes(step.text)), `expected text ${JSON.stringify(step.text)}`);
     }
     case 'expectUrl': return must(await poll(async () => page.url().includes(step.expectUrl)), `URL ${redactUrl(page.url())} does not contain ${JSON.stringify(step.expectUrl)}`);
     case 'back': await page.goBack({ waitUntil: 'load', timeout: 15000 }); return;
     case 'ariaSnapshot': throw Object.assign(new Error('ariaSnapshot is only asserted in the emitted Playwright spec'), { skip: true });
+    case 'capture': {
+      await fs.mkdir(ctx.checkpointDir, { recursive: true });
+      await pageMode(page, 'settle');
+      const base = `${ctx.storyId}-${step.capture}`.replace(/[^A-Za-z0-9_-]/g, '_');
+      const shot = path.join(ctx.checkpointDir, `${base}.png`);
+      await page.screenshot({ path: shot, animations: 'disabled', caret: 'hide' });
+      const cp = { name: step.capture, story: ctx.storyId, viewport: ctx.viewport, step: n, screenshot: path.basename(shot) };
+      if (step.panel) {
+        const P = locate(page, step.panel);
+        if ((await P.count()) === 1 && (await P.isVisible())) {
+          const panelShot = path.join(ctx.checkpointDir, `${base}-panel.png`);
+          await P.screenshot({ path: panelShot, animations: 'disabled', caret: 'hide', timeout: 5000 });
+          cp.panel = path.basename(panelShot);
+        } else cp.panelMissing = `${describeTarget(step.panel)} not found or not visible: viewport capture only`;
+      }
+      cp.defects = (await runPageChecks(page, { checks: CHECKPOINT_CHECKS })).defects;
+      for (const d of cp.defects) ctx.checks.push({ ...d, checkpoint: `${ctx.storyId}/${step.capture}`, step: n });
+      ctx.checkpoints.push(cp);
+      return;
+    }
     default: throw new Error(`unknown action ${a}`);
   }
 }
 
-export async function runStories(doc, { baseUrl, chromium }) {
+export async function runStories(doc, { baseUrl, chromium, clock = null, checkpointDir = path.join(PATHS.latest, 'checkpoints') }) {
   const browser = await chromium.launch();
   const out = [];
   try {
     for (const s of doc.stories) {
       const vp = s.viewport || 'desktop';
       const context = await browser.newContext({ ...VIEWPORTS[vp], serviceWorkers: 'block' });
+      await applyClock(context, clock);
+      await context.addInitScript(LOAF_INIT);
       const page = await context.newPage();
-      const ctx = { baseUrl, trigger: null };
+      const ctx = { baseUrl, trigger: null, triggerDesc: '', storyId: s.id, viewport: vp, checkpointDir, checks: [], checkpoints: [] };
       const steps = [];
-      let status = 'PASS', failure = null;
+      const started = Date.now();
+      let status = 'PASS', failure = null, perf = null, perfUnsupported = false;
       for (const [i, step] of s.steps.entries()) {
         const n = i + 1, action = actionOf(step)[0];
         try {
-          if (i === 0 && action !== 'goto') await runStep(page, { goto: '/' }, ctx);
-          await runStep(page, step, ctx);
+          if (i === 0 && action !== 'goto') await runStep(page, { goto: '/' }, ctx, 0);
+          const interactive = INTERACTIVE.includes(action);
+          const t0 = interactive ? await page.evaluate(() => performance.now()).catch(() => null) : null;
+          const bars = ['click', 'toggle', 'press'].includes(action) ? await pageMode(page, 'bars').catch(() => null) : null;
+          await runStep(page, step, ctx, n);
           steps.push({ n, action, status: 'PASS' });
+          if (interactive && t0 !== null) {
+            const loaf = await collectLoaf(page, t0);
+            if (loaf.unsupported) perfUnsupported = true;
+            else if (loaf.worst && (!perf || loaf.worst.duration > perf.durationMs)) {
+              perf = { step: n, action, target: describeTarget(targetOf(step) || step.target), durationMs: Math.round(loaf.worst.duration), culprit: culpritOf(loaf.worst) };
+            }
+          }
+          if (bars) localeWrap(bars, await pageMode(page, 'bars').catch(() => null), ctx, n, step.locale === true);
         } catch (err) {
           if (err.skip) { steps.push({ n, action, status: 'SKIPPED', detail: err.message }); continue; }
           const kind = err instanceof ReadbackError ? 'readback' : err.safety ? 'safety' : 'action';
-          const message = redactUrl(String(err.message).split('\n')[0]).slice(0, 240);
+          let message = redactUrl(String(err.message).split('\n')[0]).slice(0, 240);
+          if (/strict mode violation/i.test(err.message)) {
+            const count = err.message.match(/resolved to (\d+) elements/)?.[1];
+            message = `ambiguous target ${describeTarget(targetOf(step))}${count ? ` matches ${count} elements` : ''}; use the inventory locator (exact / within) from inventory.json`;
+          }
           steps.push({ n, action, status: kind === 'readback' ? 'FAIL' : 'ERROR', detail: message });
           failure = { step: n, action, target: describeTarget(targetOf(step)), kind, message };
           status = kind === 'readback' ? 'FAIL' : 'INCONCLUSIVE';
           break;
         }
       }
-      out.push({ id: s.id, title: s.title || '', viewport: vp, status, steps, ...(failure ? { failure } : {}) });
+      if (perf) perf.severity = perfSeverity(perf.durationMs);
+      out.push({ id: s.id, title: s.title || '', viewport: vp, status, ms: Date.now() - started, steps, ...(failure ? { failure } : {}),
+        perf: perf || (perfUnsupported ? 'UNSUPPORTED' : null), checks: ctx.checks, checkpoints: ctx.checkpoints });
       await context.close();
     }
   } finally {
@@ -437,6 +631,8 @@ async function main(argv = process.argv.slice(2)) {
   const url = session.data?.url || doc.url;
   if (!url) { console.error('[smoke-spec] ERROR: no target URL (start a session with preflight.mjs or set "url" in stories.json).'); return 1; }
   const baseUrl = new URL(url).origin + '/';
+  const clock = parseClock(argv);
+  if (clock.error) { console.error(`[smoke-spec] ERROR: ${clock.error}`); return 1; }
 
   const { errors, warnings } = validateStories(doc, inventory);
   if (!inventory) warnings.push(`no inventory at ${inventoryPath}: run probe-matrix.mjs first for coverage and inventory checks`);
@@ -447,7 +643,12 @@ async function main(argv = process.argv.slice(2)) {
   const excludedList = [];
   for (const inv of Object.values(inventory?.viewports || {})) for (const c of inv.classes || []) if (c.excluded) for (const r of c.representatives) excludedList.push(`${r.selector} "${r.name}" (${c.excluded})`);
   const excluded = [...new Set(excludedList)];
-  const summary = { stories: doc.stories.length, warnings, excluded: excluded.slice(0, 10) };
+  const summary = { stories: doc.stories.length, clock: clockLabel(clock.iso), warnings, excluded: excluded.slice(0, 10) };
+  // Clock parity: the probe's captures and the stories should see the same "now".
+  const probeClock = (await readJson(path.join(PATHS.latest, 'probe.json')))?.clock;
+  if (probeClock && probeClock !== clockLabel(clock.iso)) {
+    warnings.push(`clock mismatch: probe-matrix ran with clock ${probeClock}, smoke-spec with ${clockLabel(clock.iso)}; pass ${probeClock === 'real' ? 'no --clock' : `--clock ${probeClock}`} for parity`);
+  }
 
   let runResults = null;
   if (argv.includes('--run')) {
@@ -458,8 +659,12 @@ async function main(argv = process.argv.slice(2)) {
     }
     const req = createRequire(path.join(SKILL_DIR, 'package.json'));
     const { chromium } = req('playwright');
-    const stories = await runStories(doc, { baseUrl, chromium });
-    runResults = { ranAt: new Date().toISOString(), url: redactUrl(url), stories };
+    const checkpointDir = path.join(PATHS.latest, 'checkpoints');
+    await fs.rm(checkpointDir, { recursive: true, force: true }); // checkpoints belong to this run only
+    const stories = await runStories(doc, { baseUrl, chromium, clock: clock.iso, checkpointDir });
+    runResults = { ranAt: new Date().toISOString(), url: redactUrl(url), clock: clockLabel(clock.iso), stories };
+    const cps = stories.flatMap((st) => st.checkpoints);
+    if (cps.length) await fs.writeFile(path.join(checkpointDir, 'index.json'), JSON.stringify(cps, null, 2));
   }
   const coverage = computeCoverage(doc, inventory, runResults);
   await fs.mkdir(PATHS.latest, { recursive: true });
@@ -469,6 +674,13 @@ async function main(argv = process.argv.slice(2)) {
     await fs.writeFile(path.join(PATHS.latest, 'stories-run.json'), JSON.stringify({ ...runResults, coverage: { covered: coverage.covered, total: coverage.total, excluded: coverage.excluded }, excludedControls: excluded }, null, 2));
     summary.run = Object.fromEntries(runResults.stories.map((s) => [s.id, s.failure ? `${s.status} @ step ${s.failure.step} ${s.failure.action}: ${s.failure.message.slice(0, 100)}` : s.status]));
     summary.readbackFailures = runResults.stories.filter((s) => s.failure?.kind === 'readback').length;
+    const checks = runResults.stories.flatMap((s) => s.checks.map((c) => `${c.id} @ ${c.checkpoint ? `checkpoint ${c.checkpoint}` : `story ${s.id} step ${c.step}`}`));
+    if (checks.length) summary.layoutChecks = checks.slice(0, 12);
+    const cps = runResults.stories.flatMap((s) => s.checkpoints.map((c) => `checkpoints/${c.screenshot}${c.panelMissing ? ' (panel missing)' : ''}`));
+    if (cps.length) summary.checkpoints = cps;
+    const perf = runResults.stories.filter((s) => s.perf && typeof s.perf === 'object' && s.perf.severity).map((s) => `${s.perf.severity} ${s.id} step ${s.perf.step}: ${s.perf.durationMs}ms (${s.perf.culprit})`);
+    if (perf.length) summary.perf = perf;
+    if (runResults.stories.some((s) => s.perf === 'UNSUPPORTED')) summary.perfStatus = 'UNSUPPORTED (no long-animation-frame in this Chromium)';
   }
 
   if (argv.includes('--emit')) {
@@ -476,7 +688,7 @@ async function main(argv = process.argv.slice(2)) {
     const loc = specLocation(root, runners);
     const specPath = getArg('--out', loc.spec);
     await fs.mkdir(path.dirname(specPath), { recursive: true });
-    await fs.writeFile(specPath, specSource(doc, { baseUrl, coverage, excluded }));
+    await fs.writeFile(specPath, specSource(doc, { baseUrl, coverage, excluded, clock: clock.iso }));
     let wroteConfig = false;
     if (loc.config && !(await exists(loc.config))) {
       await fs.writeFile(loc.config, [

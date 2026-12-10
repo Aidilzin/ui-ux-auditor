@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.1.0 — 2026-12-11 (field-test fixes, post-click checkpoints, Zero-Context Novice pass)
+
+Every check stays generic and app-agnostic. The fixes come from the `flood-monitor` field test.
+
+### Part A: field-test fixes
+1. **Accessible names in `inventory.json`** now match Playwright's `getByRole({ name })`.
+   - Non-inline children (inline-block, inline-flex, block) and `<br>` are space-padded, so badges read `"2 Danger"`, never `"2Danger"`.
+   - Screen-reader-only (clipped) text is included. Only `display: none`, `visibility: hidden`, `[hidden]`, `aria-hidden="true"` and non-rendered tags are skipped. `::before`/`::after` string content counts.
+   - `<summary>` has no ARIA role in Playwright, so it is now `generic` with an exact-text locator, where it used to be an unreachable `button`.
+   - Duplicate names get `"ambiguous": N`. Their `locator` adds `exact` and/or `within` (the nearest unique named landmark, dialog or toolbar), or is marked `unresolved`. An integration test resolves every representative locator to exactly one element with real Playwright.
+   - Stories accept `within: T` (run and codegen). Ambiguous targets are warned at validation, and a strict-mode violation becomes INCONCLUSIVE with the inventory hint.
+2. **Archive `artifacts/latest/`.** A new session moves the whole folder into `.audit/archive/<stamp>/latest/`, so a stale `critic-evidence.json`, `stories-run.json` or `checkpoints/` can no longer leak into fresh scoring. Resuming a session archives nothing.
+3. **Clock parity.**
+   - `probe-matrix.mjs` no longer freezes time at 2026-01-15. Both scripts run on real time by default, and `--clock <iso>` (shared `lib/clock.mjs`) freezes `Date` in the probe, `--run` and the emitted spec (`test.beforeEach`).
+   - `probe.json` and `stories-run.json` record `clock`, and `smoke-spec.mjs` warns when the two differ.
+4. **Severity calibration.**
+   - `FOCUS-OBSCURED` is P0 at `focus:hidden` when every hit-test point is covered (WCAG 2.4.11 AA) and P2 at `focus:partial` when partly covered (2.4.12 AAA). This replaces the single 20% threshold.
+   - `CONTRAST-DUAL`: WCAG AA failure stays P0. APCA-only shortfalls drop to P2 (`page:apca-only`).
+   - `static-slop-scan.mjs` exempts black/white literals inside mask declarations: CSS (including multi-line values), `-webkit-mask*`, `mask-border`, JSX `maskImage`/`WebkitMaskImage` and Tailwind `[mask-image:…]`.
+   - **Waivers:** an optional `.audit-ignore.json` (`lib/waivers.mjs`) holds `{ id (glob), path | location (glob), reason }`. Paths are normalized from `\` to `/`.
+     - A waiver without a reason is ignored.
+     - P0 is never waivable.
+     - Waived static findings stay in `static.json` marked `waived`, but do not count toward totals or the exit code.
+     - `score-evidence.mjs` turns waived findings into `DEFERRED` with the reason. Removing the waiver reopens them.
+5. **Unmounted triggers fail fast.** `dismiss` checks that the `open` trigger still exists before checking focus return. If it is gone, the step fails at once (`FLOW-READBACK`) and names `document.activeElement`, where it used to time out after 30s. Every per-call evaluate inside a poll now has a 1s timeout, and the emitted spec adds `toBeAttached` before `toBeFocused`.
+6. **gitignore check.** `preflight.mjs` asks `git check-ignore -q .audit`, so `.git/info/exclude`, nested `.gitignore` files and the global excludes count. Outside a repo it falls back to the root `.gitignore`.
+
+### Part B: post-click checkpoints and five deterministic checks
+- **Shared in-page engine** `scripts/lib/page-checks.mjs`, used by both `probe-matrix.mjs` and `smoke-spec.mjs`.
+  - `TYP-CLIP` and `LAY-COLLIDE` moved there unchanged.
+  - Pure helpers (`intervalCoverage`, `groupRows`, `strandedSeparators`, `perfSeverity`, `panelShift`, `boxOverlap`) are stringified into one self-contained `page.evaluate` expression and unit-tested in a bare `vm` context.
+- **`capture` story step** `{ "capture": "name", "panel"?: T }`:
+  - It writes `checkpoints/<story>-<name>.png` (plus `-panel.png`) and `checkpoints/index.json`.
+  - It runs `TYP-CLIP`, `LAY-COLLIDE` and `IA-BURIED-SIBLINGS` on the open state.
+  - `score-evidence.mjs` ingests these findings with the viewport `checkpoint:<story>/<name>`.
+- **`LAY-DEADSPACE` (P2, at rest):** a floating fixed or absolute bar that is at least 320px wide, not full-bleed, bar-shaped and painted. It is flagged when its visible content covers less than 55% of its inner width **and** leaves one empty edge of at least 35%. `space-between` bars with content at both ends are not flagged.
+- **`LAY-SHIFT-ON-TOGGLE` (P2, `--run`):** a toggle, switch or checkbox inside an open container moves that container by 16px or more, or makes it newly collide with fixed chrome. Containers are dialogs, popovers, menus, `[data-panel]` and `aside`; for plain `<div>` popovers it falls back to the nearest fixed or absolute ancestor smaller than 90% of the viewport.
+- **`LAY-LOCALE-WRAP` (P2, `--run`):** after `<html lang>` changes, or after a step tagged `"locale": true`, a one-row toolbar, tablist, menubar, nav or fixed flex dock wraps onto more rows or leaves a divider stranded at a row edge.
+- **`IA-BURIED-SIBLINGS` (P2, at rest and at checkpoints):** inside an open scrollable panel, one child fills more than 80% of the visible height while later siblings start below the fold, with no collapse control and no scroll cue. Native scrollbars do not count as a cue.
+- **`PERF-INTERACTION` (P1 above 300ms, P2 for 150–300ms):** a buffered `long-animation-frame` observer is installed by an init script.
+  - After each interactive step it waits 2 rAF plus 200ms, then keeps frames with `firstUIEventTimestamp > 0` and `startTime + duration ≥ t0`.
+  - It reports the worst frame per story and its culprit script, or "(layout/paint — no script attribution)" when no script is attributed.
+  - Without LoAF support it records `"UNSUPPORTED"`.
+- `stories-run.json` stories now carry `ms`, `perf`, `checks` and `checkpoints`.
+
+### Part C: audience-aware Zero-Context Novice pass
+- `preflight.mjs --audience general-public|prosumer|technical-specialist` (default `general-public`) is stored in `session.json` and `diagnosis.json`.
+- Five comprehension IDs were added to the rubric: `CX-JARGON`, `CX-LEGEND`, `CX-SILENT-TOGGLE`, `CX-ATTRIBUTION` and `CX-OVERLAY-LEGIBILITY`.
+  - The auditor evaluates them over the resting captures **and** the checkpoints.
+  - `score-evidence.mjs` sets their severity from the audience table. For example, `CX-JARGON` is P1 for the general public, P2 for prosumers and P3 for specialists, so critic drift cannot move it.
+- `critic-evidence.schema.json` adds the `CX` domain and an optional `checkpoint` field.
+- `ui-auditor.md` is now a two-pass protocol: probe and stories (with `capture` steps and `"locale": true` on language clicks), then the critic and CX pass after `--run`. `ui-verifier.md` opens checkpoints for open-state findings.
+
+**Tests:** 138, up from 102.
+- The new `test/v21.test.mjs` has 25 unit tests.
+- The new `test/fixtures/panel-page.html` comes with 11 integration tests.
+- Existing archive and focus tests were updated for the new contracts.
 
 ## 2.0.0 — 2026-12-11 (ui-ux-auditor v2: consolidation and rename)
 
