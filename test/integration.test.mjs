@@ -432,3 +432,69 @@ describe('panel-page.html (v2.1: accnames, checkpoints, dead space, buried sibli
     assert.ok(!real.json.warnings.some((w) => /clock mismatch/.test(w)));
   });
 });
+
+describe('v2.2.0: CX-EMOJI-OVERUSE, TYP-WALL-OF-TEXT and IA-TOGGLE-CLOSE (Chromium)', { timeout: 300000 }, () => {
+  let r, smoke, runJson, diag;
+  before(async () => {
+    r = await audit('v22-page.html');
+    await writeJson(path.join(r.dir, '.audit', 'stories.json'), {
+      stories: [
+        {
+          id: 'S1', title: 'Stuck Forecast trigger fails IA-TOGGLE-CLOSE even without aria-expanded', viewport: 'desktop',
+          steps: [
+            { goto: '/v22-page.html' },
+            { open: { role: 'button', name: 'Forecast', exact: true }, dialog: { role: 'dialog', name: 'Forecast' }, toggleClose: true },
+            { dismiss: { role: 'button', name: 'Close forecast' }, dialog: { role: 'dialog', name: 'Forecast' } },
+          ],
+        },
+        {
+          id: 'S2', title: 'Reversible Layers trigger passes IA-TOGGLE-CLOSE', viewport: 'desktop',
+          steps: [
+            { goto: '/v22-page.html' },
+            { open: { role: 'button', name: 'Layers', exact: true }, dialog: { role: 'dialog', name: 'Layers' }, toggleClose: true },
+            { dismiss: 'trigger', dialog: { role: 'dialog', name: 'Layers' } },
+          ],
+        },
+        {
+          id: 'S3', title: 'Warnings dialog catches CX-EMOJI-OVERUSE and TYP-WALL-OF-TEXT at checkpoint', viewport: 'desktop',
+          steps: [
+            { goto: '/v22-page.html' },
+            { open: { role: 'button', name: '⚠️ Warnings' }, dialog: { role: 'dialog', name: 'Warnings' }, toggleClose: true },
+            { capture: 'warnings-open', panel: { role: 'dialog', name: 'Warnings' } },
+            { dismiss: 'trigger', dialog: { role: 'dialog', name: 'Warnings' } },
+          ],
+        },
+      ],
+    });
+    smoke = await run('smoke-spec.mjs', ['--run'], { cwd: r.dir, timeout: 120000 });
+    runJson = await readJson(path.join(r.dir, '.audit', 'artifacts', 'latest', 'stories-run.json'));
+    await run('score-evidence.mjs', [], { cwd: r.dir });
+    diag = await readJson(path.join(r.dir, '.audit', 'diagnosis.json'));
+  });
+
+  test('IA-TOGGLE-CLOSE flags stuck Forecast trigger and passes reversible Layers trigger', () => {
+    assert.equal(smoke.code, 0, smoke.stderr);
+    const s1 = runJson.stories.find((s) => s.id === 'S1');
+    const s2 = runJson.stories.find((s) => s.id === 'S2');
+    assert.ok(s1.checks.some((c) => c.id === 'IA-TOGGLE-CLOSE' && c.severity === 'P2'), JSON.stringify(s1.checks));
+    assert.ok(!s2.checks.some((c) => c.id === 'IA-TOGGLE-CLOSE'), JSON.stringify(s2.checks));
+    assert.equal(s2.status, 'PASS');
+  });
+
+  test('CX-EMOJI-OVERUSE and TYP-WALL-OF-TEXT fire on open warnings panel and score as P2', () => {
+    const s3 = runJson.stories.find((s) => s.id === 'S3');
+    assert.ok(s3.checks.some((c) => c.id === 'CX-EMOJI-OVERUSE' && c.severity === 'P2'), JSON.stringify(s3.checks));
+    assert.ok(s3.checks.some((c) => c.id === 'TYP-WALL-OF-TEXT' && c.severity === 'P2'), JSON.stringify(s3.checks));
+    assert.ok(diag.defects.some((d) => d.id === 'CX-EMOJI-OVERUSE' && d.severity === 'P2'));
+    assert.ok(diag.defects.some((d) => d.id === 'TYP-WALL-OF-TEXT' && d.severity === 'P2'));
+    assert.ok(diag.defects.some((d) => d.id === 'IA-TOGGLE-CLOSE' && d.severity === 'P2'));
+  });
+
+  test('MAP-MARKER-QUALITY flags un-anchored / low-contrast / overflowing marker and ignores good marker with aria-hidden ripple', () => {
+    const mq = r.report.viewports.desktop.defects.find((d) => d.id === 'MAP-MARKER-QUALITY');
+    assert.ok(mq, 'MAP-MARKER-QUALITY should fire on #bad-marker');
+    assert.equal(mq.severity, 'P2');
+    assert.deepEqual(mq.samples.map((s) => s.selector), ['div#bad-marker.maplibregl-marker']);
+    assert.ok(diag.defects.some((d) => d.id === 'MAP-MARKER-QUALITY' && d.severity === 'P2'));
+  });
+});

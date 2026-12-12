@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — 2026-12-12 (emoji iconography, text-wall detection & reversible toggle-close)
+
+1. **`CX-EMOJI-OVERUSE` (P2, at rest & checkpoints):** Flags system/colored emoji glyphs (`Extended_Pictographic`, excluding `©`/`®`/`™`) used as primary UI iconography in buttons, tabs, headings, badges, or panels instead of cohesive vector/SVG icons. Also calibrated in `CX_SEVERITY` (`score-evidence.mjs`).
+2. **`TYP-WALL-OF-TEXT` (P2, at rest & checkpoints):** Detects raw, unformatted multi-line text blocks (> 100 words or > 5 lines without headings, lists, bold keywords, or badges) or excessive ALL-CAPS blocks inside open alerts, dialogs, drawers, or panels.
+3. **`IA-TOGGLE-CLOSE` (P2, `smoke-spec.mjs --run`):** Verifies that clicking an active/expanded panel or tab trigger while its panel is already open dismisses the panel (`aria-expanded="false"` or panel hidden). Automatically probes triggers with `aria-expanded="true"` / `aria-pressed="true"` / active `role="tab"`, and supports explicit `"toggleClose": true` on `open` steps (closing the missing-ARIA blind spot) as well as `{ "dismiss": "trigger" }`.
+4. **Zoomed canvas / map checkpoints (`canvas-zoomed` & `CX-OVERLAY-LEGIBILITY`):** Story generation now requires a zoomed-in `{ "capture": "canvas-zoomed" }` checkpoint whenever interactive zoom controls appear alongside a `<canvas>`, and `CX-OVERLAY-LEGIBILITY` explicitly directs Pass 2 to inspect it for label occlusion and coarse overlay drift.
+5. **`MAP-MARKER-QUALITY` (P2, at rest & checkpoints):** Inspects DOM map markers (`.maplibregl-marker`, `.leaflet-marker-icon`, `[data-marker]`) for cluster badge contrast (< 4.5:1), rim-offset badge overflow (> 4px, decorative `aria-hidden`/`pointer-events: none` ripples exempt), and teardrop pin bottom-tip anchoring (`.maplibregl-marker-anchor-bottom` or `data-anchor="bottom"`).
+
 ## 2.1.0 — 2026-12-11 (field-test fixes, post-click checkpoints, Zero-Context Novice pass)
 
 Every check stays generic and app-agnostic. The fixes come from the `flood-monitor` field test.

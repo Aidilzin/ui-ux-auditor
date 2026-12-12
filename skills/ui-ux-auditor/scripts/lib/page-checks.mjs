@@ -96,7 +96,39 @@ export function boxOverlap(a, b, minPx) {
   return w >= minPx && h >= minPx ? { width: w, height: h } : null;
 }
 
-export const HELPERS = { intervalCoverage, groupRows, strandedSeparators, perfSeverity, panelShift, boxOverlap };
+/** Extract system/colored emoji glyphs from UI text (excludes benign legal symbols ©/®/™). */
+export function extractEmojis(text) {
+  const matches = String(text || '').match(/\p{Extended_Pictographic}/gu) || [];
+  return matches.filter((ch) => !/^[©®™]$/.test(ch));
+}
+
+/** Detect raw unstructured or ALL-CAPS text walls inside dialogs, alerts, or drawers. */
+export function analyzeTextWall({ text, lineCount = 0, hasStructure = false }) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return { wall: false, reason: null, words: 0, capsRatio: 0 };
+  const words = clean.split(/\s+/).filter(Boolean).length;
+  const letters = clean.replace(/[^A-Za-z]/g, '');
+  const upper = letters.replace(/[^A-Z]/g, '').length;
+  const capsRatio = letters.length ? upper / letters.length : 0;
+  if ((words >= 15 || letters.length >= 80) && capsRatio > 0.7) {
+    return { wall: true, reason: `ALL-CAPS text block (${words} words, ${Math.round(capsRatio * 100)}% uppercase)`, words, capsRatio };
+  }
+  if (!hasStructure && (words > 100 || (lineCount > 5 && words >= 45))) {
+    return { wall: true, reason: `unstructured text block (${words} words, ~${Math.round(lineCount)} lines, no headings/lists/badges)`, words, capsRatio };
+  }
+  return { wall: false, reason: null, words, capsRatio };
+}
+
+/** Validate map marker badge contrast, rim overflow, and teardrop bottom-tip anchoring. */
+export function checkMarkerBadge({ contrastRatio = null, overflowPx = 0, isTeardrop = false, hasBottomAnchor = true }) {
+  const issues = [];
+  if (typeof contrastRatio === 'number' && contrastRatio < 4.5) issues.push(`badge contrast ${contrastRatio.toFixed(2)}:1 < 4.5:1`);
+  if (overflowPx > 4) issues.push(`floating badge overflows marker by ${Math.round(overflowPx)}px`);
+  if (isTeardrop && !hasBottomAnchor) issues.push('teardrop pin is not bottom-anchored');
+  return { ok: issues.length === 0, issues };
+}
+
+export const HELPERS = { intervalCoverage, groupRows, strandedSeparators, perfSeverity, panelShift, boxOverlap, extractEmojis, analyzeTextWall, checkMarkerBadge };
 
 /** The helper object as a JS source expression (each helper is self-contained). */
 export function helpersSource() {
@@ -373,6 +405,136 @@ async function inPage(opts, h) {
       detail: `Scrollable panel flooded by one child; ${buried[0].buried} sibling section(s) buried below the fold with no collapse or scroll cue: ${buried.slice(0, 2).map((b) => `${b.panel} › ${b.selector} fills ${b.fillPct}% (hides "${b.buriedLabels.join('", "')}")`).join('; ')}` });
   }
 
+  // CX-EMOJI-OVERUSE: system/colored emoji glyphs used as primary UI icons in buttons, tabs, headings, badges or panels.
+  if (want.has('CX-EMOJI-OVERUSE')) {
+    const hits = [];
+    let totalEmojis = 0;
+    let leadingIconHit = false;
+    const CHROME_SEL = 'button, [role="button"], [role="tab"], a, h1, h2, h3, h4, h5, h6, label, summary, [role="alert"], [role="status"], [class*="badge"], [class*="chip"], [class*="pill"], [class*="tag"]';
+    const seenEl = new Set();
+    for (const el of document.querySelectorAll(CHROME_SEL)) {
+      if (hits.length >= 30) break;
+      if (!shown(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0 || !inViewport(r)) continue;
+      // Avoid double-counting an ancestor when a child already matches CHROME_SEL with the same text.
+      if ([...el.querySelectorAll(CHROME_SEL)].some((c) => seenEl.has(c))) continue;
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      const emojis = h.extractEmojis(txt);
+      if (!emojis.length) continue;
+      seenEl.add(el);
+      totalEmojis += emojis.length;
+      const first = txt.slice(0, 4);
+      if (h.extractEmojis(first).length > 0) leadingIconHit = true;
+      hits.push({ ...sampleOf(el, r), emojis: [...new Set(emojis)].slice(0, 5), emojiCount: emojis.length });
+    }
+    if (totalEmojis >= 2 || leadingIconHit) {
+      defects.push({ id: 'CX-EMOJI-OVERUSE', domain: 'CX', severity: 'P2', selector: 'ui:emoji', count: totalEmojis, samples: samplesOf(hits),
+        detail: `System emoji used as UI iconography (${totalEmojis} glyph(s) across ${hits.length} control/heading/badge element(s)): ${hits.slice(0, 3).map((x) => `${x.selector} [${x.emojis.join(' ')}]`).join('; ')}` });
+    }
+  }
+
+  // TYP-WALL-OF-TEXT: raw unformatted (>100 words or >5 lines with no headings/lists/badges) or ALL-CAPS text blocks
+  // inside open alerts, dialogs, drawers, or panels.
+  if (want.has('TYP-WALL-OF-TEXT')) {
+    const walls = [];
+    const seenText = new Set();
+    const CONTAINERS = `${PANEL}, [role="alert"], [role="status"]`;
+    const STRUCT = 'h1, h2, h3, h4, h5, h6, ul, ol, dl, details, table, strong, b, button';
+    for (const root of document.querySelectorAll(CONTAINERS)) {
+      if (!shown(root)) continue;
+      const rr = root.getBoundingClientRect();
+      if (rr.width === 0 || rr.height === 0 || !inViewport(rr)) continue;
+      const blocks = [root, ...root.querySelectorAll('p, div, article, section, li')];
+      for (const el of blocks) {
+        if (walls.length >= 20) break;
+        if (!shown(el)) continue;
+        // Skip outer wrappers that have child <p>/<div>/<section> blocks we will check individually.
+        if (el !== root && el.querySelector('p, section, article, ul, ol')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 80 || r.height < 24) continue;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt.length < 80) continue;
+        const sig = txt.slice(0, 80);
+        if (seenText.has(sig)) continue;
+        const cs = getComputedStyle(el);
+        const fs = parseFloat(cs.fontSize) || 14;
+        const lh = parseFloat(cs.lineHeight) || fs * 1.4;
+        const lineCount = r.height / Math.max(10, lh);
+        const hasStructure = el.querySelectorAll(STRUCT).length > 0 || el.querySelectorAll('p').length >= 2;
+        const res = h.analyzeTextWall({ text: txt, lineCount, hasStructure });
+        if (res.wall) {
+          seenText.add(sig);
+          walls.push({ ...sampleOf(el, r), words: res.words, lines: Math.round(lineCount), reason: res.reason });
+        }
+      }
+    }
+    if (walls.length) {
+      defects.push({ id: 'TYP-WALL-OF-TEXT', domain: 'TYP', severity: 'P2', selector: 'panel:wall-of-text', count: walls.length, samples: samplesOf(walls),
+        detail: `Unstructured or ALL-CAPS wall of text inside panel/alert: ${walls.slice(0, 2).map((w) => `${w.selector} (${w.reason})`).join('; ')}` });
+    }
+  }
+
+  // MAP-MARKER-QUALITY: DOM map markers — check teardrop bottom-tip anchoring, rim-offset badge overflow
+  // (ignoring decorative aria-hidden / pointer-events:none ripples), and cluster badge text contrast.
+  if (want.has('MAP-MARKER-QUALITY')) {
+    const parseRgb = (s) => {
+      const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(String(s || ''));
+      return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null;
+    };
+    const lum = ({ r, g, b }) => {
+      const f = (v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+    const paintedBg = (el) => {
+      for (let n = el; n && n !== document.body; n = n.parentElement) {
+        const bg = parseRgb(getComputedStyle(n).backgroundColor);
+        if (bg && bg.a > 0.5) return bg;
+      }
+      return null;
+    };
+    const badMarkers = [];
+    const seenM = new Set();
+    for (const el of document.querySelectorAll('.maplibregl-marker, .leaflet-marker-icon, [data-marker], [data-pin-shape="teardrop"]')) {
+      if (badMarkers.length >= 20) break;
+      const host = el.closest('.maplibregl-marker') || el;
+      if (seenM.has(host) || !shown(host)) continue;
+      seenM.add(host);
+      const mr = host.getBoundingClientRect();
+      if (mr.width === 0 || mr.height === 0 || !inViewport(mr)) continue;
+      const isTeardrop = host.dataset.pinShape === 'teardrop' || !!host.querySelector('[data-pin-shape="teardrop"]');
+      const hasBottomAnchor = host.classList.contains('maplibregl-marker-anchor-bottom') ||
+        host.dataset.anchor === 'bottom' || !!host.querySelector('[data-anchor="bottom"]');
+      let worstOverflow = 0;
+      let worstContrast = null;
+      for (const b of host.querySelectorAll('span, div, b, strong')) {
+        if (b.getAttribute('aria-hidden') === 'true') continue;
+        const bcs = getComputedStyle(b);
+        if (bcs.pointerEvents === 'none' || !shown(b)) continue;
+        const txt = [...b.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join('');
+        if (!txt) continue;
+        const br = b.getBoundingClientRect();
+        if (br.width === 0 || br.height === 0) continue;
+        const ov = Math.max(0, mr.left - br.left, br.right - mr.right, mr.top - br.top, br.bottom - mr.bottom);
+        if (ov > worstOverflow) worstOverflow = ov;
+        const fg = parseRgb(bcs.color);
+        const bg = paintedBg(b);
+        if (fg && bg) {
+          const r = ratio(fg, bg);
+          if (worstContrast === null || r < worstContrast) worstContrast = r;
+        }
+      }
+      const res = h.checkMarkerBadge({ contrastRatio: worstContrast, overflowPx: worstOverflow, isTeardrop, hasBottomAnchor });
+      if (!res.ok) badMarkers.push({ ...sampleOf(host, mr), issues: res.issues });
+    }
+    if (badMarkers.length) {
+      defects.push({ id: 'MAP-MARKER-QUALITY', domain: 'LAY', severity: 'P2', selector: 'map:marker', count: badMarkers.length, samples: samplesOf(badMarkers),
+        detail: `Map marker legibility/anchoring defect: ${badMarkers.slice(0, 2).map((m) => `${m.selector} (${m.issues.join(', ')})`).join('; ')}` });
+    }
+  }
+
   return { defects };
 }
 
@@ -388,5 +550,5 @@ export function runPageChecks(page, { checks }) {
 
 export const pageMode = (page, mode, extra = {}) => page.evaluate(pageScript({ mode, ...extra }));
 
-export const CHECKPOINT_CHECKS = ['TYP-CLIP', 'LAY-COLLIDE', 'IA-BURIED-SIBLINGS'];
-export const REST_CHECKS = ['LAY-COLLIDE', 'TYP-CLIP', 'LAY-DEADSPACE', 'IA-BURIED-SIBLINGS'];
+export const CHECKPOINT_CHECKS = ['TYP-CLIP', 'LAY-COLLIDE', 'IA-BURIED-SIBLINGS', 'CX-EMOJI-OVERUSE', 'TYP-WALL-OF-TEXT', 'MAP-MARKER-QUALITY'];
+export const REST_CHECKS = ['LAY-COLLIDE', 'TYP-CLIP', 'LAY-DEADSPACE', 'IA-BURIED-SIBLINGS', 'CX-EMOJI-OVERUSE', 'TYP-WALL-OF-TEXT', 'MAP-MARKER-QUALITY'];

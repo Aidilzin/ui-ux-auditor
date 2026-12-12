@@ -66,7 +66,8 @@ Look at the resting captures **and every `checkpoints/*.png`** (open popovers, s
 | `CX-LEGEND` | Colour-coded overlays, scales or cryptic single-letter status badges with no inline key or text equivalent | P1 | P2 | P2 |
 | `CX-SILENT-TOGGLE` | Turning a layer or filter on changes nothing visible and shows no empty/status feedback ("No reports in this area"), so it looks broken | P2 | P2 | P2 |
 | `CX-ATTRIBUTION` | Crowdsourced or external data (reports, alerts, forecasts) shown without saying who or what produced it, or when | P2 | P2 | P2 |
-| `CX-OVERLAY-LEGIBILITY` | Semi-transparent overlays or graphics hide the labels, roads or text under them | P2 | P2 | P2 |
+| `CX-OVERLAY-LEGIBILITY` | Semi-transparent overlays, boundary lines, raster layers, or map pins hide, wash out, or cut through basemap/chart text labels, drift from coastlines at high zoom, or render poorly anchored/low-contrast cluster badges; inspect `canvas-zoomed` checkpoints specifically | P2 | P2 | P2 |
+| `CX-EMOJI-OVERUSE` | System/colored emoji glyphs (⚠️, ⏳, 💨, 🌊, 📍, etc.) used as primary UI iconography in buttons, tabs, headings, badges, or panels instead of cohesive vector/SVG icons | P2 | P2 | P2 |
 
 - Cite a selector (or `file:line`). Add `"checkpoint": "<story>/<name>"` when the evidence is in a checkpoint capture.
 - Use any negative weight: `score-evidence.mjs` replaces the severity and weight with this table for the session audience, so do not argue severity in prose.
@@ -116,6 +117,10 @@ These come from `probe-matrix.mjs` / `static-slop-scan.mjs`. Cite them; never du
 | `FLOW-READBACK` | stories | P1 | A story step's read-back failed (`smoke-spec.mjs --run`): a value, `aria-*` state, dialog visibility, focus return or URL did not change as the step expected. Usually a silent no-op. Blocks closure until a re-run passes. Action errors (a selector not found) are INCONCLUSIVE, not defects |
 | `LAY-DEADSPACE` | probe | P2 | A floating fixed/absolute bar (≥320px wide, not a full-bleed navbar) whose visible content covers < 55% of its width and leaves one empty edge ≥ 35%. `space-between` bars with content at both ends are not flagged |
 | `IA-BURIED-SIBLINGS` | probe / checkpoint | P2 | Inside an open scrollable panel, one child or uncollapsed list fills > 80% of the visible height and later sibling sections start below the fold, with no collapse control and no scroll cue (fade, sticky "more" chip, jump links). Native scrollbars do not count |
+| `CX-EMOJI-OVERUSE` | probe / checkpoint | P2 | System/colored emoji characters used as primary UI iconography in controls, tabs, headings, or badges (≥ 2 glyphs in UI chrome or an emoji prefixing an interactive/heading/badge label) |
+| `TYP-WALL-OF-TEXT` | probe / checkpoint | P2 | Raw, unstructured text (> 100 words or > 5 lines with no headings, lists, or badges) or an excessive ALL-CAPS block inside an open alert, dialog, drawer, or panel |
+| `IA-TOGGLE-CLOSE` | stories | P2 | Clicking an active/expanded panel or tab trigger while its panel is already open is a no-op or leaves the panel trapped open instead of dismissing it (`aria-expanded="false"` or panel hidden) |
+| `MAP-MARKER-QUALITY` | probe / checkpoint | P2 | DOM map marker or cluster badge has low text contrast (< 4.5:1), a rim-offset floating badge overflowing > 4px outside the marker bounds (decorative ripples exempt), or a teardrop pin missing bottom-tip anchoring (`.maplibregl-marker-anchor-bottom` / `data-anchor="bottom"`) |
 | `LAY-SHIFT-ON-TOGGLE` | stories | P2 | Clicking a toggle/switch/checkbox inside an open popover, dialog or panel (or a plain fixed/absolute `<div>` popover) moves the panel ≥ 16px or makes it collide with fixed chrome |
 | `LAY-LOCALE-WRAP` | stories | P2 | After a step changes `<html lang>` (or is tagged `"locale": true`), a single-row toolbar/nav/dock wraps onto more rows or strands a divider at a row edge |
 | `PERF-INTERACTION` | stories | P1/P2 | Worst UI-triggered Long Animation Frame during a story: > 300ms P1, 150–300ms P2. Reports the culprit script, or "layout/paint" when no script is attributed |

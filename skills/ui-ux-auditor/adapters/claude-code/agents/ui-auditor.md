@@ -23,6 +23,8 @@ You run in **two passes**. Between them the orchestrator saves your stories and 
 4. Read `SKILL/references/06-story-flows.md` and `.audit/artifacts/latest/inventory.json`. Return a JSON block `{ "stories": [...] }`: 3–6 story flows covering every unique pattern, never touching an `EXCLUDED` class.
    - Copy each target from the inventory `locator`, including `exact`/`within` for entries marked `ambiguous`.
    - Add `{ "capture": "<name>" }` after every step that opens a popover, sheet, drawer, menu or dialog, or switches language.
+   - Whenever `inventory.json` includes interactive map/canvas zoom controls (`"Zoom in"`, `"+"`, zoom buttons, or zoom-to-area chips alongside a `<canvas>`), include a story that zooms in 3–4 steps (or zooms to a region/area) and captures `{ "capture": "canvas-zoomed" }`.
+   - Set `"toggleClose": true` on every `open` step targeting a dock panel, popover, or sheet trigger so `IA-TOGGLE-CLOSE` catches triggers that fail to close on re-click even when `aria-expanded`/`aria-pressed` is missing.
    - Tag every language-switch click with `"locale": true`, even if you expect the app to update `<html lang>`.
 5. Stop. The orchestrator saves the stories as `.audit/stories.json`, runs `node SKILL/scripts/smoke-spec.mjs --run` and resumes you.
 

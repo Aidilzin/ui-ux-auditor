@@ -37,6 +37,7 @@ export const CX_SEVERITY = {
   'CX-SILENT-TOGGLE': { 'general-public': 'P2', prosumer: 'P2', 'technical-specialist': 'P2' },
   'CX-ATTRIBUTION': { 'general-public': 'P2', prosumer: 'P2', 'technical-specialist': 'P2' },
   'CX-OVERLAY-LEGIBILITY': { 'general-public': 'P2', prosumer: 'P2', 'technical-specialist': 'P2' },
+  'CX-EMOJI-OVERUSE': { 'general-public': 'P2', prosumer: 'P2', 'technical-specialist': 'P2' },
 };
 
 function severityFromWeight(w) {

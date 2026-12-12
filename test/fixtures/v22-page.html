@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>v2.2.0 fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #fff; color: #0f172a; }
+    .bar { display: flex; gap: 8px; }
+    button { min-height: 44px; padding: 0 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: #f8fafc; color: #0f172a; cursor: pointer; }
+    [role="dialog"] { margin-top: 12px; width: 340px; padding: 16px; border: 1px solid #cbd5e1; border-radius: 12px; background: #fff; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Weather Monitor</h1>
+    <div class="bar">
+      <button id="btn-stuck" type="button">Forecast</button>
+      <button id="btn-good" type="button" aria-expanded="false">Layers</button>
+      <button id="btn-warn" type="button" aria-expanded="false">⚠️ Warnings</button>
+    </div>
+
+    <!-- Stuck panel: clicking Forecast again does NOT close it -->
+    <div id="panel-stuck" role="dialog" aria-label="Forecast" hidden>
+      <h2 tabindex="-1">Forecast</h2>
+      <p>Moderate rain expected this afternoon.</p>
+      <button id="close-stuck" type="button">Close forecast</button>
+    </div>
+
+    <!-- Good reversible panel: clicking Layers again closes it -->
+    <div id="panel-good" role="dialog" aria-label="Layers" hidden>
+      <h2 tabindex="-1">Layers</h2>
+      <p>Rain radar and wind vectors.</p>
+      <button id="close-good" type="button">Close layers</button>
+    </div>
+
+    <!-- Unformatted ALL-CAPS + >100 word wall of text + emojis -->
+    <div id="panel-warn" role="dialog" aria-label="Warnings" hidden>
+      <h2 tabindex="-1">⚠️ Active Warnings</h2>
+      <p id="wall">SECTION A: FOR MALAYSIAN WATERS THUNDERSTORMS HEAVY RAIN AND STRONG WINDS ARE EXPECTED OVER THE WATERS OF PERLIS AND KEDAH PENANG PERAK SELANGOR EAST JOHOR PAHANG TERENGGANU KELANTAN NORTHERN SARAWAK EASTERN SABAH LAHAD DATU UNTIL 5:00 AM THIS CONDITION MAY CAUSE STRONG WINDS UP TO 50 KMPH AND ROUGH SEAS WITH WAVE HEIGHT UP TO 3.5 METRES AND IS DANGEROUS TO SMALL BOATS SECTION B: FOR SHIPPING THUNDERSTORMS HEAVY RAIN AND STRONG WINDS ARE EXPECTED OVER EASTERN PART OF PHUKET SAMUI TIOMAN SOUTHWESTERN CONDORE NORTHERN STRAITS OF MELAKA REEF NORTH NORTHERN REEF SOUTH PALAWAN UNTIL 5:00 AM THIS CONDITION MAY CAUSE STRONG WINDS UP TO 50 KMPH AND ROUGH SEAS WITH WAVE HEIGHT UP TO 3.5 METRES AND IS DANGEROUS TO SMALL BOATS</p>
+      <span class="badge">💨 50 km/h</span>
+      <span class="badge">🌊 3.5 m</span>
+      <button id="close-warn" type="button">Close warnings</button>
+    </div>
+
+    <!-- Map markers: one bad (not bottom-anchored + low contrast rim overflow), one good (bottom-anchored + aria-hidden ripple) -->
+    <div style="margin-top:24px;display:flex;gap:32px;align-items:center;">
+      <div id="bad-marker" class="maplibregl-marker" data-pin-shape="teardrop" style="position:relative;width:36px;height:44px;background:#dc2626;border-radius:18px;">
+        <span style="position:absolute;right:-10px;top:-8px;background:#fef08a;color:#eab308;font-size:11px;padding:1px 4px;">5</span>
+      </div>
+      <div id="good-marker" class="maplibregl-marker maplibregl-marker-anchor-bottom" data-pin-shape="teardrop" style="position:relative;width:44px;height:44px;">
+        <span aria-hidden="true" style="position:absolute;inset:-8px;border:2px solid #dc2626;border-radius:999px;pointer-events:none;"></span>
+        <span style="display:inline-flex;align-items:center;justify-content:center;background:#b91c1c;color:#ffffff;font-size:12px;padding:2px 8px;border-radius:999px;">5</span>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const btnStuck = document.getElementById('btn-stuck');
+    const panelStuck = document.getElementById('panel-stuck');
+    btnStuck.addEventListener('click', () => {
+      // Bug: always opens, never toggles closed, and has no aria-expanded.
+      panelStuck.hidden = false;
+      panelStuck.querySelector('h2').focus();
+    });
+    document.getElementById('close-stuck').addEventListener('click', () => {
+      panelStuck.hidden = true;
+      btnStuck.focus();
+    });
+
+    const btnGood = document.getElementById('btn-good');
+    const panelGood = document.getElementById('panel-good');
+    btnGood.addEventListener('click', () => {
+      const next = panelGood.hidden;
+      panelGood.hidden = !next;
+      btnGood.setAttribute('aria-expanded', String(next));
+      if (next) panelGood.querySelector('h2').focus();
+      else btnGood.focus();
+    });
+    document.getElementById('close-good').addEventListener('click', () => {
+      panelGood.hidden = true;
+      btnGood.setAttribute('aria-expanded', 'false');
+      btnGood.focus();
+    });
+
+    const btnWarn = document.getElementById('btn-warn');
+    const panelWarn = document.getElementById('panel-warn');
+    btnWarn.addEventListener('click', () => {
+      const next = panelWarn.hidden;
+      panelWarn.hidden = !next;
+      btnWarn.setAttribute('aria-expanded', String(next));
+      if (next) panelWarn.querySelector('h2').focus();
+      else btnWarn.focus();
+    });
+    document.getElementById('close-warn').addEventListener('click', () => {
+      panelWarn.hidden = true;
+      btnWarn.setAttribute('aria-expanded', 'false');
+      btnWarn.focus();
+    });
+  </script>
+</body>
+</html>

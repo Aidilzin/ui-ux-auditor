@@ -86,6 +86,7 @@ export function validateStories(doc, inventory) {
         if (v && typeof v === 'object' && v.within !== undefined && !isTarget(v.within)) errors.push(`${where}: ${k}.within must be a target with one of ${TARGET_KEYS.join('|')}`);
       }
       if (step.locale !== undefined && typeof step.locale !== 'boolean') errors.push(`${where}: "locale" must be true or false`);
+      if (step.toggleClose !== undefined && typeof step.toggleClose !== 'boolean') errors.push(`${where}: "toggleClose" must be true or false`);
       if (a === 'capture') {
         if (typeof step.capture !== 'string' || !CAPTURE_NAME.test(step.capture)) errors.push(`${where}: capture needs a name of 1–60 letters, digits, "-" or "_"`);
         else if (captures.has(step.capture)) errors.push(`${where}: duplicate capture name "${step.capture}" in story ${sid}`);
@@ -283,7 +284,11 @@ export function stepCode(step, n) {
     }
     case 'dismiss': {
       const D = locatorCode(step.dialog || { role: 'dialog' });
-      const act = typeof step.dismiss === 'object' ? `await (await safe(${locatorCode(step.dismiss)})).click();` : `await page.keyboard.press(${q(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape')});`;
+      const act = step.dismiss === 'trigger'
+        ? 'await (await safe(trigger)).click();'
+        : typeof step.dismiss === 'object'
+          ? `await (await safe(${locatorCode(step.dismiss)})).click();`
+          : `await page.keyboard.press(${q(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape')});`;
       return [act, `await expect(${D}).toBeHidden(); // read-back`,
         `await expect(trigger, 'the open trigger was unmounted, so focus cannot return to it').toBeAttached({ timeout: 1000 }); // trigger still mounted`,
         `await expect(trigger).toBeFocused(); // focus returned to the trigger`];
@@ -502,10 +507,50 @@ async function runStep(page, step, ctx, n) {
       ctx.triggerDesc = describeTarget(t);
       const D = locate(page, step.dialog || { role: 'dialog' });
       must(await poll(() => D.isVisible()), `${describeTarget(step.dialog || { role: 'dialog' })} did not become visible`);
-      must(await poll(() => D.evaluate((d) => d.contains(document.activeElement), undefined, Q)), 'focus did not move into the dialog'); return;
+      must(await poll(() => D.evaluate((d) => d.contains(document.activeElement), undefined, Q)), 'focus did not move into the dialog');
+      // IA-TOGGLE-CLOSE: verify clicking an active panel/tab trigger while its panel is open closes it.
+      if (step.toggleClose !== false) {
+        const triggerAlive = (await L.count().catch(() => 0)) === 1 && (await L.isVisible().catch(() => false));
+        const attrs = triggerAlive
+          ? await L.evaluate((el) => ({
+            expanded: el.getAttribute('aria-expanded'),
+            pressed: el.getAttribute('aria-pressed'),
+            role: el.getAttribute('role') || '',
+            selected: el.getAttribute('aria-selected'),
+          }), undefined, Q).catch(() => null)
+          : null;
+        const shouldProbe = step.toggleClose === true || (attrs && (attrs.expanded === 'true' || attrs.pressed === 'true' || (attrs.role === 'tab' && attrs.selected === 'true')));
+        if (shouldProbe && triggerAlive) {
+          await L.click(T);
+          const closed = await poll(async () => !(await D.isVisible().catch(() => false)) || (await L.getAttribute('aria-expanded', Q).catch(() => null)) === 'false', { timeout: 800, interval: 80 });
+          if (closed === true) {
+            await L.click(T);
+            await poll(() => D.isVisible(), { timeout: 1500, interval: 80 });
+          } else {
+            ctx.checks.push({
+              id: 'IA-TOGGLE-CLOSE', domain: 'IA', severity: 'P2', selector: describeTarget(t), step: n,
+              detail: `Re-clicking active trigger ${describeTarget(t)} did not close ${describeTarget(step.dialog || { role: 'dialog' })} (story ${ctx.storyId} step ${n})`,
+            });
+          }
+        }
+      }
+      return;
     }
     case 'dismiss': {
       const D = locate(page, step.dialog || { role: 'dialog' });
+      if (step.dismiss === 'trigger' && ctx.trigger) {
+        await assertSafe(ctx.trigger, a);
+        await ctx.trigger.click(T);
+        const closed = await poll(async () => !(await D.isVisible()), { timeout: 1500, interval: 80 });
+        if (closed !== true) {
+          ctx.checks.push({
+            id: 'IA-TOGGLE-CLOSE', domain: 'IA', severity: 'P2', selector: ctx.triggerDesc || 'trigger', step: n,
+            detail: `Re-clicking active trigger ${ctx.triggerDesc} did not close ${describeTarget(step.dialog || { role: 'dialog' })} (story ${ctx.storyId} step ${n})`,
+          });
+          throw new ReadbackError(`re-clicking trigger ${ctx.triggerDesc} left dialog open`);
+        }
+        return;
+      }
       if (typeof step.dismiss === 'object') { const C = locate(page, step.dismiss); await assertSafe(C, a); await C.click(T); }
       else await page.keyboard.press(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape');
       must(await poll(async () => !(await D.isVisible())), 'dialog still visible after dismiss');
