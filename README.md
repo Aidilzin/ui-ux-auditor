@@ -2,8 +2,8 @@
 
 An agent skill that measures live web UIs with Playwright, axe-core, and CDP probes before an LLM touches copy, hierarchy, or code.
 
-[![Release](https://img.shields.io/badge/release-v2.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-138%20passing-brightgreen)](#project-layout--development)
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-146%20passing-brightgreen)](#project-layout--development)
 [![Node](https://img.shields.io/badge/node-%3E%3D18.17-informational)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -56,11 +56,12 @@ In Claude Code, optional hooks enforce the pre-diagnosis edit block and closure 
 | **5-viewport matrix** (`desktop` 1440×900, `tablet` 768×1024, `mobile` 390×844, `reflow320` 320×800, `landscape` 667×375) | Horizontal overflow (`LAY-OVERFLOW`), fixed/sticky chrome collisions (`LAY-COLLIDE`), 1–6px flex/grid sibling drift (`LAY-ALIGN`), and mobile content-to-chrome ratios below 60% (`SNR-01`). |
 | **Accessibility & focus** | `axe-core` WCAG A/AA rules (`AXE-*`), forced `:focus-visible` checks with transitions frozen (`STATE-FOCUS`), and a 7×7 hit-test grid per Tab stop separating fully hidden focus (`FOCUS-OBSCURED` P0, WCAG 2.4.11 AA) from partial occlusion (P2, WCAG 2.4.12 AAA). |
 | **Pixel-verified contrast** | `CONTRAST-DUAL` checks WCAG 2.2 AA (P0) and APCA (P2), re-measuring failing samples against rendered pixels so text over sibling backdrops (segmented-control thumbs, positioned pills) does not false-positive. |
-| **Text, chrome & mobile CSS** | Clipped text without an ellipsis (`TYP-CLIP`), floating bars ≥320px wide with <55% content and ≥35% empty edge (`LAY-DEADSPACE`), scrollable panels where one child buries later siblings below the fold with no scroll cue (`IA-BURIED-SIBLINGS`), `color-scheme` mismatches (`VH-07`), and mobile guardrails (`MOB-INPUT`, `MOB-SAFEAREA`, `MOB-OVERSCROLL`, `MOB-HOVERONLY`, `ERG-TARGET`, `ERG-SPACING`). |
+| **Text, chrome & mobile CSS** | Clipped text without an ellipsis (`TYP-CLIP`), raw >100-word or ALL-CAPS text walls inside alerts/drawers (`TYP-WALL-OF-TEXT`), floating bars ≥320px wide with <55% content and ≥35% empty edge (`LAY-DEADSPACE`), scrollable panels where one child buries later siblings below the fold with no scroll cue (`IA-BURIED-SIBLINGS`), map marker contrast/overflow/teardrop bottom-anchoring (`MAP-MARKER-QUALITY`), `color-scheme` mismatches (`VH-07`), and mobile guardrails (`MOB-INPUT`, `MOB-SAFEAREA`, `MOB-OVERSCROLL`, `MOB-HOVERONLY`, `ERG-TARGET`, `ERG-SPACING`). |
 
 ### Interactive Flows & Jank
 - **Story-flow read-backs (`FLOW-READBACK`, P1):** `probe-matrix.mjs` inventories interactive controls using Playwright-exact accessible names and scoped `within` locators. `smoke-spec.mjs --run` runs 3–6 flows and verifies every step actually worked—catching silent no-ops, Escape dropping focus to `<body>`, or an unmounted trigger that would otherwise hang a test for 30s.
-- **Post-click checkpoints:** `{ "capture": "<name>" }` steps snapshot open popovers, drawers, sheets, and alternate locales to `checkpoints/` and re-run `TYP-CLIP`, `LAY-COLLIDE`, and `IA-BURIED-SIBLINGS` on the open state.
+- **Reversible panel toggles (`IA-TOGGLE-CLOSE`, P2):** Verifies that clicking an active/expanded panel or tab trigger while its panel is open dismisses it (`aria-expanded="false"` or panel hidden), including triggers missing ARIA via explicit `"toggleClose": true`.
+- **Post-click & zoomed-canvas checkpoints:** `{ "capture": "<name>" }` steps snapshot open popovers, drawers, sheets, alternate locales, and zoomed map/canvas states (`canvas-zoomed`) to `checkpoints/` and re-run `TYP-CLIP`, `LAY-COLLIDE`, `IA-BURIED-SIBLINGS`, `CX-EMOJI-OVERUSE`, `TYP-WALL-OF-TEXT`, and `MAP-MARKER-QUALITY` on the open state.
 - **Popover shift & locale wrap:** `LAY-SHIFT-ON-TOGGLE` catches a checkbox or switch shoving its own popover ≥16px or into fixed chrome. `LAY-LOCALE-WRAP` catches a language switch breaking a single-row dock or toolbar onto two rows or stranding a divider at a row edge.
 - **Interaction stalls (`PERF-INTERACTION`):** A buffered `long-animation-frame` (LoAF) observer flags UI-triggered stalls >300ms (P1) and 150–300ms (P2), reporting the culprit script or layout/paint attribution. Supports `--clock <iso>` when time-dependent UIs must be frozen consistently across probe, run, and emitted spec.
 
@@ -69,7 +70,7 @@ In Claude Code, optional hooks enforce the pre-diagnosis edit block and closure 
 - **Audience-calibrated severity:** Pass `--audience general-public|prosumer|technical-specialist` to `preflight.mjs`. `score-evidence.mjs` locks severity to the audience table so critic drift cannot downgrade blockers:
   - `CX-JARGON` (unexplained acronyms or tautological helper text) — **P1** for `general-public`, **P2** for `prosumer`, **P3** for `technical-specialist`
   - `CX-LEGEND` (colour-coded overlays or cryptic single-letter badges with no key) — **P1** for `general-public`, **P2** otherwise
-  - `CX-SILENT-TOGGLE`, `CX-ATTRIBUTION`, `CX-OVERLAY-LEGIBILITY` — **P2** across all audiences
+  - `CX-SILENT-TOGGLE`, `CX-ATTRIBUTION`, `CX-OVERLAY-LEGIBILITY`, `CX-EMOJI-OVERUSE` — **P2** across all audiences
 
 ### Visual Diffs & Regression Specs
 - **Region-cropped visual triage (`visual-triage.mjs`):** Pure-JS `@blazediff/core` compares baseline vs. latest captures (25px noise floor, anti-aliasing ignored, `[data-audit-mask]` respected), clusters changes on an 8px grid, and emits side-by-side `pair.png` crops (≤640×360 per side) tagged with overlapping selectors and defect IDs.
@@ -137,7 +138,7 @@ ui-ux-auditor/
 │   └── adapters/            claude-code (hooks + subagents), antigravity, generic
 ├── scripts/                 install-global.mjs
 ├── dist/                    Packaged ui-ux-auditor.skill bundle
-├── test/                    138 unit + real-Chromium integration tests and HTML fixtures
+├── test/                    146 unit + real-Chromium integration tests and HTML fixtures
 └── docs/SOURCE.md           Design origin and architecture rationale
 ```
 
@@ -147,7 +148,7 @@ Run the test suite locally:
 npm run setup               # installs playwright, @axe-core/playwright, @blazediff/core, and Chromium
 npm test                    # unit tests (no browser launch required)
 npm run test:integration    # real Chromium against test/fixtures/*.html
-npm run test:all            # full suite (138 tests)
+npm run test:all            # full suite (146 tests)
 ```
 
 Further reading: [CHANGELOG.md](CHANGELOG.md) · [TODO.md](TODO.md) · [docs/SOURCE.md](docs/SOURCE.md)
