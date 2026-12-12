@@ -2,6 +2,7 @@
   "name": "ui-ux-auditor",
   "version": "2.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Development project for the ui-ux-auditor agent skill (tests, fixtures, packaging).",
   "type": "module",
   "engines": {

@@ -2,6 +2,7 @@
   "name": "ui-ux-auditor-skill",
   "version": "2.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Runtime dependencies for the ui-ux-auditor agent skill scripts.",
   "type": "module",
   "engines": {
