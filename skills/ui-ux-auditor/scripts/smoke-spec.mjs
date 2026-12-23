@@ -10,6 +10,7 @@
  *                                               become FLOW-READBACK (P1) in score-evidence.mjs.
  *   node scripts/smoke-spec.mjs --emit          ...and write a Playwright spec where only Playwright collects it.
  *   Options: --stories <file>  --inventory <file>  --out <spec path>  --clock <iso>
+ *            --mobile-engine <chromium|webkit|both>  --android  --cdp <url>  --serial <device-id>
  *
  * Clock: real time by default; `--clock <iso>` freezes Date in --run and in the emitted spec (same flag as probe-matrix.mjs).
  * --run also measures, per story (all report-only evidence for score-evidence.mjs):
@@ -31,24 +32,41 @@ import { PATHS, SKILL_DIR, auditPath, exists, projectRoot, readJson, readSession
 import { classifyTarget, redactUrl } from './lib/target.mjs';
 import { DESTRUCTIVE_HREF_SRC, DESTRUCTIVE_NAME_SRC, EXCLUDED_LABEL, TOGGLE_ROLES, destructiveReason } from './lib/safety.mjs';
 import { applyClock, clockLabel, parseClock } from './lib/clock.mjs';
-import { CHECKPOINT_CHECKS, pageMode, panelShift, perfSeverity, runPageChecks } from './lib/page-checks.mjs';
+import * as PC from './lib/page-checks.mjs';
 import { redactText } from './lib/target.mjs';
+import {
+  DEFAULT_FAULT_CHECKS, DEVICE_PROFILES, OVERLAY_SELECTOR, WEBKIT_SKIPPED,
+  applyFaultNetwork, applyFaultRoutes, contextOptions, dynamicChromePass, loadFaultManifest,
+  parseFaultFlag, parseMobileFlags, profileFor, resolveMobileOptions, softKeyboardPass,
+  swipePlan, tapOrClick, touchHold, touchSwipe, webkitInstallHint, webkitStatus,
+} from './lib/mobile-runtime.mjs';
+import { formatBridgeError, openDeviceBridge } from './lib/android-bridge.mjs';
+import { detectVolatileBadgeName } from './probe-matrix.mjs';
 
-export const ACTIONS = ['goto', 'click', 'fill', 'press', 'toggle', 'open', 'dismiss', 'expect', 'expectUrl', 'back', 'ariaSnapshot', 'capture'];
-const INTERACTIVE = ['click', 'fill', 'press', 'toggle', 'open', 'dismiss'];
+const { CHECKPOINT_CHECKS, pageMode, panelShift, perfSeverity, runPageChecks } = PC;
+const FAULT_CHECKS = Array.isArray(PC.FAULT_CHECKS) ? PC.FAULT_CHECKS : [...DEFAULT_FAULT_CHECKS];
+
+export const ACTIONS = ['goto', 'click', 'fill', 'press', 'toggle', 'open', 'dismiss', 'tap', 'longPress', 'mouseHold', 'swipe', 'expect', 'expectUrl', 'back', 'ariaSnapshot', 'capture'];
+const INTERACTIVE = ['click', 'fill', 'press', 'toggle', 'open', 'dismiss', 'tap', 'longPress', 'mouseHold', 'swipe'];
+const SWIPE_DIRECTIONS = ['left', 'right', 'up', 'down'];
 const CAPTURE_NAME = /^[A-Za-z0-9_-]{1,60}$/;
 const TARGET_KEYS = ['role', 'label', 'text', 'testId', 'placeholder', 'css'];
 const TOGGLE_ATTRS = ['aria-pressed', 'aria-checked', 'aria-expanded', 'aria-selected'];
 const VIEWPORTS = {
-  desktop: { viewport: { width: 1440, height: 900 } },
-  mobile: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
+  desktop: contextOptions(DEVICE_PROFILES.desktop),
+  mobile: contextOptions(DEVICE_PROFILES.mobile),
 };
 export const SPEC_NAMES = { playwright: 'ui-audit.smoke.spec.ts', standalone: 'ui-audit.smoke.pw.ts', config: 'playwright.config.mjs' };
+
+const normalizeSwipe = (raw) => (typeof raw === 'string'
+  ? { direction: raw, target: null, distance: undefined, steps: undefined }
+  : (raw && typeof raw === 'object' ? { direction: raw.direction, target: raw.target || null, distance: raw.distance, steps: raw.steps } : null));
 
 const actionOf = (step) => ACTIONS.filter((a) => Object.hasOwn(step, a));
 const targetOf = (step) => {
   const a = actionOf(step)[0];
-  if (['click', 'fill', 'toggle', 'open', 'expect', 'ariaSnapshot'].includes(a)) return step[a];
+  if (['click', 'fill', 'toggle', 'open', 'tap', 'longPress', 'mouseHold', 'expect', 'ariaSnapshot'].includes(a)) return step[a];
+  if (a === 'swipe') return normalizeSwipe(step.swipe)?.target || null;
   if (a === 'press' || a === 'dismiss') return typeof step.target === 'object' ? step.target : typeof step[a] === 'object' ? step[a] : null;
   return null;
 };
@@ -79,14 +97,40 @@ export function validateStories(doc, inventory) {
       if (acts.length !== 1) { errors.push(`${where}: exactly one action of ${ACTIONS.join('|')} (found ${acts.join(',') || 'none'})`); continue; }
       const a = acts[0];
       const t = targetOf(step);
-      if (['click', 'fill', 'toggle', 'open', 'expect', 'ariaSnapshot'].includes(a)) {
+      if (['click', 'fill', 'toggle', 'open', 'tap', 'longPress', 'mouseHold', 'expect', 'ariaSnapshot'].includes(a)) {
         if (!t || typeof t !== 'object' || !TARGET_KEYS.some((k) => k in t)) { errors.push(`${where}: ${a} needs a target with one of ${TARGET_KEYS.join('|')}`); continue; }
+      }
+      if ((a === 'longPress' || a === 'mouseHold') && step.durationMs !== undefined && (typeof step.durationMs !== 'number' || !Number.isFinite(step.durationMs) || step.durationMs <= 0)) {
+        errors.push(`${where}: ${a} "durationMs" must be a positive number`);
+      }
+      if (a === 'mouseHold') {
+        if (step.expectAbsent !== undefined && !isTarget(step.expectAbsent)) errors.push(`${where}: mouseHold "expectAbsent" must be a target with one of ${TARGET_KEYS.join('|')}`);
+        if (step.assertClosed !== undefined && !isTarget(step.assertClosed)) errors.push(`${where}: mouseHold "assertClosed" must be a target with one of ${TARGET_KEYS.join('|')}`);
+      }
+      if (a === 'swipe') {
+        const sw = normalizeSwipe(step.swipe);
+        if (!sw || !SWIPE_DIRECTIONS.includes(sw.direction)) {
+          errors.push(`${where}: swipe needs a direction string (${SWIPE_DIRECTIONS.join('|')}) or { direction, target?, distance?, steps? }`);
+          continue;
+        }
+        if (sw.target !== null && !isTarget(sw.target)) {
+          errors.push(`${where}: swipe.target must be a target with one of ${TARGET_KEYS.join('|')}`);
+          continue;
+        }
+        if (sw.distance !== undefined && (typeof sw.distance !== 'number' || !Number.isFinite(sw.distance) || sw.distance <= 0)) {
+          errors.push(`${where}: swipe.distance must be a positive number`);
+        }
+        if (sw.steps !== undefined && (typeof sw.steps !== 'number' || !Number.isInteger(sw.steps) || sw.steps <= 0)) {
+          errors.push(`${where}: swipe.steps must be a positive integer`);
+        }
       }
       for (const [k, v] of [['target', t], ['dialog', step.dialog], ['panel', step.panel]]) {
         if (v && typeof v === 'object' && v.within !== undefined && !isTarget(v.within)) errors.push(`${where}: ${k}.within must be a target with one of ${TARGET_KEYS.join('|')}`);
       }
       if (step.locale !== undefined && typeof step.locale !== 'boolean') errors.push(`${where}: "locale" must be true or false`);
       if (step.toggleClose !== undefined && typeof step.toggleClose !== 'boolean') errors.push(`${where}: "toggleClose" must be true or false`);
+      if (step.keyboard !== undefined && typeof step.keyboard !== 'boolean') errors.push(`${where}: "keyboard" must be true or false`);
+      if (step.dynamicChrome !== undefined && typeof step.dynamicChrome !== 'boolean') errors.push(`${where}: "dynamicChrome" must be true or false`);
       if (a === 'capture') {
         if (typeof step.capture !== 'string' || !CAPTURE_NAME.test(step.capture)) errors.push(`${where}: capture needs a name of 1–60 letters, digits, "-" or "_"`);
         else if (captures.has(step.capture)) errors.push(`${where}: duplicate capture name "${step.capture}" in story ${sid}`);
@@ -97,12 +141,16 @@ export function validateStories(doc, inventory) {
       if (a === 'toggle' && step.attr && !TOGGLE_ATTRS.includes(step.attr)) errors.push(`${where}: toggle attr must be one of ${TOGGLE_ATTRS.join('|')}`);
       if (a === 'expect' && !['visible', 'value', 'attr', 'count', 'focused', 'text'].some((k) => k in step)) errors.push(`${where}: expect needs visible|value|attr|count|focused|text`);
       if (a === 'goto' && typeof step.goto !== 'string') errors.push(`${where}: goto needs a path or URL string`);
-      if (t && ['click', 'fill', 'toggle', 'open', 'press', 'dismiss'].includes(a)) {
+      if (t && ['click', 'fill', 'toggle', 'open', 'tap', 'longPress', 'mouseHold', 'swipe', 'press', 'dismiss'].includes(a)) {
         const reason = destructiveReason({ name: targetName(t), role: t.role, pressed: a === 'toggle' ? 'toggle' : null });
         const inv = matchMembers(t, inventory);
         const invExcluded = inv.find((m) => m.cls.excluded);
         if (reason || invExcluded) errors.push(`${where}: ${describeTarget(t)} is ${EXCLUDED_LABEL} (${reason || invExcluded.cls.excluded})`);
         else if (inventory && !inv.length && a !== 'press' && !t.css && !t.testId) warnings.push(`${where}: ${describeTarget(t)} not in the probe inventory (fine if it only appears after an interaction)`);
+      }
+      if (t && t.exact === true) {
+        const vol = detectVolatileBadgeName(targetName(t));
+        if (vol.volatile) warnings.push(`${where}: ${describeTarget(t)} uses exact: true on a volatile badge name (${vol.suggestion})`);
       }
       const amb = t && !t.within && !t.css && !t.testId ? ambiguityHint(t, inventory) : null;
       if (amb) warnings.push(`${where}: ${describeTarget(t)} is ambiguous (${amb.count} controls share this accessible name under Playwright's substring match); use the inventory locator ${JSON.stringify(amb.locator)}`);
@@ -264,12 +312,44 @@ function locatorCode(t, base = 'page') {
 }
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
-export function stepCode(step, n) {
+export function stepCode(step, n, { touch = false } = {}) {
   const a = actionOf(step)[0];
   const L = targetOf(step) ? locatorCode(targetOf(step)) : null;
+  const tapMethod = touch ? 'tap' : 'click';
   switch (a) {
     case 'goto': return [`await page.goto(new URL(${q(step.goto)}, BASE_URL).href);`];
     case 'click': return [`await (await safe(${L})).click();`];
+    case 'tap': return [`await (await safe(${L})).${tapMethod}();`];
+    case 'longPress': {
+      const ms = Number.isFinite(step.durationMs) && step.durationMs > 0 ? step.durationMs : 600;
+      return [`await touchHold(page, await safe(${L}), ${ms});`];
+    }
+    case 'mouseHold': {
+      const ms = Number.isFinite(step.durationMs) && step.durationMs > 0 ? step.durationMs : 600;
+      const lines = [
+        `const mhTarget${n} = await safe(${L});`,
+        `await mhTarget${n}.scrollIntoViewIfNeeded();`,
+        `const mhBox${n} = await mhTarget${n}.boundingBox();`,
+        `if (!mhBox${n}) throw new Error('mouseHold target has no bounding box (hidden or detached)');`,
+        `await page.mouse.move(mhBox${n}.x + mhBox${n}.width / 2, mhBox${n}.y + mhBox${n}.height / 2);`,
+        `await page.mouse.down();`,
+        `await page.waitForTimeout(${ms});`,
+        `await page.mouse.up();`,
+      ];
+      for (const absent of [step.expectAbsent, step.assertClosed].filter(Boolean)) {
+        lines.push(`await expect(${locatorCode(absent)}).toBeHidden();`);
+      }
+      return lines;
+    }
+    case 'swipe': {
+      const sw = normalizeSwipe(step.swipe);
+      const parts = [];
+      if (sw.target) parts.push(`locator: await safe(${locatorCode(sw.target)})`);
+      parts.push(`direction: ${q(sw.direction)}`);
+      if (sw.distance !== undefined) parts.push(`distance: ${Number(sw.distance)}`);
+      if (sw.steps !== undefined) parts.push(`steps: ${Number(sw.steps)}`);
+      return [`await touchSwipe(page, { ${parts.join(', ')} });`];
+    }
     case 'fill': return [`await (await safe(${L})).fill(${q(step.value)});`, `await expect(${L}).toHaveValue(${q(step.value)}); // read-back`];
     case 'press': return [step.target ? `await (await safe(${locatorCode(step.target)})).press(${q(step.press)});` : `await page.keyboard.press(${q(step.press)});`];
     case 'toggle': {
@@ -332,11 +412,27 @@ export function specSource(doc, { baseUrl, coverage, excluded, clock = null }) {
     '}',
     '',
   ];
+  const usesTouchHelpers = (doc.stories || []).some((s) => (s.steps || []).some((st) => 'longPress' in st || 'swipe' in st));
+  if (usesTouchHelpers) {
+    head.push(
+      '// Touch gesture helpers (same implementation as smoke-spec.mjs --run).',
+      swipePlan.toString(),
+      touchHold.toString(),
+      touchSwipe.toString(),
+      '',
+    );
+  }
   const body = [];
   for (const vp of Object.keys(VIEWPORTS)) {
     const stories = (doc.stories || []).filter((s) => (s.viewport || 'desktop') === vp);
     if (!stories.length) continue;
-    body.push(`test.describe(${q(`ui-audit smoke (${vp})`)}, () => {`, `  test.use(${JSON.stringify(VIEWPORTS[vp])});`);
+    const isTouchVp = !!VIEWPORTS[vp].hasTouch;
+    const baseUse = { viewport: VIEWPORTS[vp].viewport, isMobile: VIEWPORTS[vp].isMobile, hasTouch: VIEWPORTS[vp].hasTouch };
+    const extraUse = {};
+    if (VIEWPORTS[vp].deviceScaleFactor) extraUse.deviceScaleFactor = VIEWPORTS[vp].deviceScaleFactor;
+    if (VIEWPORTS[vp].userAgent) extraUse.userAgent = VIEWPORTS[vp].userAgent;
+    body.push(`test.describe(${q(`ui-audit smoke (${vp})`)}, () => {`, `  test.use(${JSON.stringify(baseUse)});`);
+    if (Object.keys(extraUse).length) body.push(`  test.use(${JSON.stringify(extraUse)});`);
     if (clock) body.push(`  test.beforeEach(async ({ page }) => { await page.clock.setFixedTime(new Date(${q(clock)})); }); // --clock parity with probe-matrix/--run`);
     for (const s of stories) {
       body.push('', `  test(${q(`${s.id}: ${s.title || ''}`.trim())}, async ({ page }) => {`);
@@ -346,7 +442,7 @@ export function specSource(doc, { baseUrl, coverage, excluded, clock = null }) {
       if (!('goto' in (s.steps[0] || {}))) body.push(`    await page.goto(new URL('/', BASE_URL).href); // same start as smoke-spec --run`);
       s.steps.forEach((st, i) => {
         if ('open' in st) opened = true;
-        stepCode(st, i + 1)
+        stepCode(st, i + 1, { touch: isTouchVp })
           .filter((line) => opened || !/\/\/ (focus returned|trigger still mounted)/.test(line))
           .forEach((line) => body.push(`    ${line.replace(/^const trigger = /, usesTrigger ? 'trigger = ' : 'const trigger = ')}`));
       });
@@ -473,6 +569,19 @@ function localeWrap(before, after, ctx, n, tagged) {
   }
 }
 
+async function withMobilePassCdp(page, ctx, fn) {
+  let cdp = null;
+  if (ctx.engine === 'android-cdp') {
+    cdp = await page.context().newCDPSession(page).catch(() => null);
+  }
+  try {
+    const vpCtx = await page.evaluate(() => ({ width: Math.round(window.innerWidth), height: Math.round(window.innerHeight) })).catch(() => ({ width: ctx.touch ? 390 : 1440, height: ctx.touch ? 844 : 900 }));
+    return await fn(vpCtx, cdp);
+  } finally {
+    if (cdp) await cdp.detach().catch(() => {});
+  }
+}
+
 async function runStep(page, step, ctx, n) {
   const a = actionOf(step)[0];
   const t = targetOf(step);
@@ -483,12 +592,59 @@ async function runStep(page, step, ctx, n) {
     case 'click': {
       await assertSafe(L, a);
       const probe = await shiftBefore(page, L, a);
-      await L.click(T);
+      await tapOrClick(L, T, ctx.touch);
       await shiftAfter(page, probe, ctx, n);
       return;
     }
-    case 'fill': await assertSafe(L, a); await L.fill(step.value, T);
-      must(await poll(async () => (await L.inputValue(Q)) === step.value), `value did not read back as ${JSON.stringify(step.value)} (got ${JSON.stringify(await L.inputValue(Q).catch(() => null))})`); return;
+    case 'tap': {
+      await assertSafe(L, a);
+      const probe = await shiftBefore(page, L, a);
+      await tapOrClick(L, T, ctx.touch);
+      await shiftAfter(page, probe, ctx, n);
+      return;
+    }
+    case 'longPress': {
+      await assertSafe(L, a);
+      await touchHold(page, L, step.durationMs ?? 600);
+      return;
+    }
+    case 'mouseHold': {
+      await assertSafe(L, a);
+      await L.scrollIntoViewIfNeeded(T);
+      const box = await L.boundingBox(T);
+      if (!box) throw new Error('mouseHold target has no bounding box (hidden or detached)');
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.waitForTimeout(Number.isFinite(step.durationMs) && step.durationMs > 0 ? step.durationMs : 600);
+      await page.mouse.up();
+      for (const [key, target] of [['expectAbsent', step.expectAbsent], ['assertClosed', step.assertClosed]]) {
+        if (!target) continue;
+        const A = locate(page, target);
+        must(await poll(async () => !(await A.isVisible().catch(() => false))), `expected ${key} ${describeTarget(target)} to be hidden/absent after mouseHold`);
+      }
+      return;
+    }
+    case 'swipe': {
+      const sw = normalizeSwipe(step.swipe);
+      if (L) await assertSafe(L, a);
+      await touchSwipe(page, { locator: L, direction: sw.direction, distance: sw.distance, steps: sw.steps });
+      return;
+    }
+    case 'fill': {
+      await assertSafe(L, a);
+      await L.fill(step.value, T);
+      must(await poll(async () => (await L.inputValue(Q)) === step.value), `value did not read back as ${JSON.stringify(step.value)} (got ${JSON.stringify(await L.inputValue(Q).catch(() => null))})`);
+      if (ctx.touch === true && step.keyboard !== false) {
+        const inOverlay = await L.evaluate((el, sel) => !!el.closest(sel), OVERLAY_SELECTOR, Q).catch(() => false);
+        if (inOverlay) {
+          const kbd = await withMobilePassCdp(page, ctx, (vpCtx, cdp) =>
+            softKeyboardPass(page, vpCtx, runPageChecks, { cdp, engine: ctx.engine, maxInputs: 1, checkOverlayCollapse: true }));
+          for (const d of kbd.defects) ctx.checks.push({ ...d, step: n });
+        }
+      }
+      return;
+    }
     case 'press': if (step.target) { const P = locate(page, step.target); await assertSafe(P, a); await P.press(step.press, T); } else await page.keyboard.press(step.press); return;
     case 'toggle': {
       const attr = step.attr || 'aria-pressed';
@@ -496,13 +652,13 @@ async function runStep(page, step, ctx, n) {
       const before = await L.getAttribute(attr, T);
       const want = before === 'true' ? 'false' : 'true';
       const probe = await shiftBefore(page, L, a);
-      await L.click(T);
+      await tapOrClick(L, T, ctx.touch);
       await shiftAfter(page, probe, ctx, n);
       must(await poll(async () => (await L.getAttribute(attr, Q)) === want), `${attr} stayed ${JSON.stringify(before)} after click (expected ${want}): silent no-op`); return;
     }
     case 'open': {
       await assertSafe(L, a);
-      await L.click(T);
+      await tapOrClick(L, T, ctx.touch);
       ctx.trigger = L;
       ctx.triggerDesc = describeTarget(t);
       const D = locate(page, step.dialog || { role: 'dialog' });
@@ -521,10 +677,10 @@ async function runStep(page, step, ctx, n) {
           : null;
         const shouldProbe = step.toggleClose === true || (attrs && (attrs.expanded === 'true' || attrs.pressed === 'true' || (attrs.role === 'tab' && attrs.selected === 'true')));
         if (shouldProbe && triggerAlive) {
-          await L.click(T);
+          await tapOrClick(L, T, ctx.touch);
           const closed = await poll(async () => !(await D.isVisible().catch(() => false)) || (await L.getAttribute('aria-expanded', Q).catch(() => null)) === 'false', { timeout: 800, interval: 80 });
           if (closed === true) {
-            await L.click(T);
+            await tapOrClick(L, T, ctx.touch);
             await poll(() => D.isVisible(), { timeout: 1500, interval: 80 });
           } else {
             ctx.checks.push({
@@ -540,7 +696,7 @@ async function runStep(page, step, ctx, n) {
       const D = locate(page, step.dialog || { role: 'dialog' });
       if (step.dismiss === 'trigger' && ctx.trigger) {
         await assertSafe(ctx.trigger, a);
-        await ctx.trigger.click(T);
+        await tapOrClick(ctx.trigger, T, ctx.touch);
         const closed = await poll(async () => !(await D.isVisible()), { timeout: 1500, interval: 80 });
         if (closed !== true) {
           ctx.checks.push({
@@ -551,7 +707,7 @@ async function runStep(page, step, ctx, n) {
         }
         return;
       }
-      if (typeof step.dismiss === 'object') { const C = locate(page, step.dismiss); await assertSafe(C, a); await C.click(T); }
+      if (typeof step.dismiss === 'object') { const C = locate(page, step.dismiss); await assertSafe(C, a); await tapOrClick(C, T, ctx.touch); }
       else await page.keyboard.press(step.dismiss === true ? 'Escape' : step.dismiss || 'Escape');
       must(await poll(async () => !(await D.isVisible())), 'dialog still visible after dismiss');
       if (ctx.trigger) {
@@ -588,7 +744,7 @@ async function runStep(page, step, ctx, n) {
       await pageMode(page, 'settle');
       const base = `${ctx.storyId}-${step.capture}`.replace(/[^A-Za-z0-9_-]/g, '_');
       const shot = path.join(ctx.checkpointDir, `${base}.png`);
-      await page.screenshot({ path: shot, animations: 'disabled', caret: 'hide' });
+      await page.screenshot({ path: shot, animations: 'disabled', caret: 'hide', ...(ctx.deviceScaleFactor > 1 ? { scale: 'css' } : {}) });
       const cp = { name: step.capture, story: ctx.storyId, viewport: ctx.viewport, step: n, screenshot: path.basename(shot) };
       if (step.panel) {
         const P = locate(page, step.panel);
@@ -600,6 +756,20 @@ async function runStep(page, step, ctx, n) {
       }
       cp.defects = (await runPageChecks(page, { checks: CHECKPOINT_CHECKS })).defects;
       for (const d of cp.defects) ctx.checks.push({ ...d, checkpoint: `${ctx.storyId}/${step.capture}`, step: n });
+      if (step.dynamicChrome === true) {
+        const dyn = await withMobilePassCdp(page, ctx, (vpCtx, cdp) =>
+          dynamicChromePass(page, vpCtx, runPageChecks, { cdp, engine: ctx.engine }));
+        cp.dynamicChrome = { height: dyn.height, defects: dyn.defects.length, ...(dyn.error ? { error: dyn.error } : {}) };
+        cp.defects.push(...dyn.defects);
+        for (const d of dyn.defects) ctx.checks.push({ ...d, checkpoint: `${ctx.storyId}/${step.capture}`, step: n });
+      }
+      if (step.keyboard === true) {
+        const kbd = await withMobilePassCdp(page, ctx, (vpCtx, cdp) =>
+          softKeyboardPass(page, vpCtx, runPageChecks, { cdp, engine: ctx.engine, checkOverlayCollapse: true }));
+        cp.keyboard = { ran: kbd.ran, ...(kbd.height ? { height: kbd.height } : {}), ...(kbd.inputs !== undefined ? { inputs: kbd.inputs } : {}), defects: kbd.defects.length, ...(kbd.error ? { error: kbd.error } : {}) };
+        cp.defects.push(...kbd.defects);
+        for (const d of kbd.defects) ctx.checks.push({ ...d, checkpoint: `${ctx.storyId}/${step.capture}`, step: n });
+      }
       ctx.checkpoints.push(cp);
       return;
     }
@@ -607,60 +777,208 @@ async function runStep(page, step, ctx, n) {
   }
 }
 
-export async function runStories(doc, { baseUrl, chromium, clock = null, checkpointDir = path.join(PATHS.latest, 'checkpoints') }) {
-  const browser = await chromium.launch();
+export async function runStories(doc, { baseUrl, chromium, webkit = null, mobileEngine = 'chromium', device = null, clock = null, checkpointDir = path.join(PATHS.latest, 'checkpoints') }) {
+  let browser = null;
+  let webkitBrowser = null;
   const out = [];
   try {
     for (const s of doc.stories) {
       const vp = s.viewport || 'desktop';
-      const context = await browser.newContext({ ...VIEWPORTS[vp], serviceWorkers: 'block' });
-      await applyClock(context, clock);
-      await context.addInitScript(LOAF_INIT);
-      const page = await context.newPage();
-      const ctx = { baseUrl, trigger: null, triggerDesc: '', storyId: s.id, viewport: vp, checkpointDir, checks: [], checkpoints: [] };
-      const steps = [];
-      const started = Date.now();
-      let status = 'PASS', failure = null, perf = null, perfUnsupported = false;
-      for (const [i, step] of s.steps.entries()) {
-        const n = i + 1, action = actionOf(step)[0];
-        try {
-          if (i === 0 && action !== 'goto') await runStep(page, { goto: '/' }, ctx, 0);
-          const interactive = INTERACTIVE.includes(action);
-          const t0 = interactive ? await page.evaluate(() => performance.now()).catch(() => null) : null;
-          const bars = ['click', 'toggle', 'press'].includes(action) ? await pageMode(page, 'bars').catch(() => null) : null;
-          await runStep(page, step, ctx, n);
-          steps.push({ n, action, status: 'PASS' });
-          if (interactive && t0 !== null) {
-            const loaf = await collectLoaf(page, t0);
-            if (loaf.unsupported) perfUnsupported = true;
-            else if (loaf.worst && (!perf || loaf.worst.duration > perf.durationMs)) {
-              perf = { step: n, action, target: describeTarget(targetOf(step) || step.target), durationMs: Math.round(loaf.worst.duration), culprit: culpritOf(loaf.worst) };
-            }
+      const isAndroidStory = !!device && vp === 'mobile';
+      const useWebkit = !isAndroidStory && vp === 'mobile' && !!webkit && (mobileEngine === 'webkit' || mobileEngine === 'both');
+      const engine = isAndroidStory ? 'android-cdp' : (useWebkit ? 'webkit' : 'chromium');
+      const vpProfile = isAndroidStory ? profileFor('mobile', 'android-cdp') : profileFor(vp, engine);
+      let context = null;
+      let page = null;
+      try {
+        if (isAndroidStory) {
+          page = await device.newPage();
+          await applyClock(page, clock);
+          await page.addInitScript(LOAF_INIT);
+        } else {
+          if (useWebkit) {
+            if (!webkitBrowser) webkitBrowser = await webkit.launch();
+            context = await webkitBrowser.newContext({ ...contextOptions(vpProfile), serviceWorkers: 'block' });
+          } else {
+            if (!browser) browser = await chromium.launch();
+            context = await browser.newContext({ ...contextOptions(vpProfile), serviceWorkers: 'block' });
           }
-          if (bars) localeWrap(bars, await pageMode(page, 'bars').catch(() => null), ctx, n, step.locale === true);
-        } catch (err) {
-          if (err.skip) { steps.push({ n, action, status: 'SKIPPED', detail: err.message }); continue; }
-          const kind = err instanceof ReadbackError ? 'readback' : err.safety ? 'safety' : 'action';
-          let message = redactUrl(String(err.message).split('\n')[0]).slice(0, 240);
-          if (/strict mode violation/i.test(err.message)) {
-            const count = err.message.match(/resolved to (\d+) elements/)?.[1];
-            message = `ambiguous target ${describeTarget(targetOf(step))}${count ? ` matches ${count} elements` : ''}; use the inventory locator (exact / within) from inventory.json`;
-          }
-          steps.push({ n, action, status: kind === 'readback' ? 'FAIL' : 'ERROR', detail: message });
-          failure = { step: n, action, target: describeTarget(targetOf(step)), kind, message };
-          status = kind === 'readback' ? 'FAIL' : 'INCONCLUSIVE';
-          break;
+          await applyClock(context, clock);
+          await context.addInitScript(LOAF_INIT);
+          page = await context.newPage();
         }
+        const ctx = {
+          baseUrl, trigger: null, triggerDesc: '', storyId: s.id, viewport: vp, engine,
+          touch: !!(vpProfile.hasTouch || vpProfile.isMobile),
+          deviceScaleFactor: vpProfile.deviceScaleFactor || 1,
+          checkpointDir, checks: [], checkpoints: [],
+        };
+        const steps = [];
+        const started = Date.now();
+        let status = 'PASS', failure = null, perf = null, perfUnsupported = false;
+        for (const [i, step] of s.steps.entries()) {
+          const n = i + 1, action = actionOf(step)[0];
+          try {
+            if (i === 0 && action !== 'goto') await runStep(page, { goto: '/' }, ctx, 0);
+            const interactive = INTERACTIVE.includes(action);
+            const t0 = interactive ? await page.evaluate(() => performance.now()).catch(() => null) : null;
+            const bars = ['click', 'tap', 'toggle', 'press'].includes(action) ? await pageMode(page, 'bars').catch(() => null) : null;
+            await runStep(page, step, ctx, n);
+            steps.push({ n, action, status: 'PASS' });
+            if (interactive && t0 !== null) {
+              const loaf = await collectLoaf(page, t0);
+              if (loaf.unsupported) perfUnsupported = true;
+              else if (loaf.worst && (!perf || loaf.worst.duration > perf.durationMs)) {
+                perf = { step: n, action, target: describeTarget(targetOf(step) || step.target), durationMs: Math.round(loaf.worst.duration), culprit: culpritOf(loaf.worst) };
+              }
+            }
+            if (bars) localeWrap(bars, await pageMode(page, 'bars').catch(() => null), ctx, n, step.locale === true);
+          } catch (err) {
+            if (err.skip) { steps.push({ n, action, status: 'SKIPPED', detail: err.message }); continue; }
+            const kind = err instanceof ReadbackError ? 'readback' : err.safety ? 'safety' : 'action';
+            let message = redactUrl(String(err.message).split('\n')[0]).slice(0, 240);
+            if (/strict mode violation/i.test(err.message)) {
+              const count = err.message.match(/resolved to (\d+) elements/)?.[1];
+              message = `ambiguous target ${describeTarget(targetOf(step))}${count ? ` matches ${count} elements` : ''}; use the inventory locator (exact / within) from inventory.json`;
+            }
+            steps.push({ n, action, status: kind === 'readback' ? 'FAIL' : 'ERROR', detail: message });
+            failure = { step: n, action, target: describeTarget(targetOf(step)), kind, message };
+            status = kind === 'readback' ? 'FAIL' : 'INCONCLUSIVE';
+            break;
+          }
+        }
+        if (perf) perf.severity = perfSeverity(perf.durationMs);
+        out.push({ id: s.id, title: s.title || '', viewport: vp, engine, status, ms: Date.now() - started, steps, ...(failure ? { failure } : {}),
+          perf: perf || (perfUnsupported ? 'UNSUPPORTED' : null), checks: ctx.checks, checkpoints: ctx.checkpoints });
+      } finally {
+        if (isAndroidStory && page) await device.closePage(page);
+        else if (context) await context.close();
       }
-      if (perf) perf.severity = perfSeverity(perf.durationMs);
-      out.push({ id: s.id, title: s.title || '', viewport: vp, status, ms: Date.now() - started, steps, ...(failure ? { failure } : {}),
-        perf: perf || (perfUnsupported ? 'UNSUPPORTED' : null), checks: ctx.checks, checkpoints: ctx.checkpoints });
-      await context.close();
     }
   } finally {
-    await browser.close();
+    if (webkitBrowser) await webkitBrowser.close().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
   }
   return out;
+}
+
+export async function runFaultScenarios(scenarios, { baseUrl, chromium, webkit = null, mobileEngine = 'chromium', device = null, clock = null, outDir = PATHS.latest }) {
+  let browser = null;
+  let webkitBrowser = null;
+  const results = [];
+  await fs.mkdir(outDir, { recursive: true });
+  try {
+    for (const sc of scenarios) {
+      const vp = sc.viewport === 'mobile' ? 'mobile' : 'desktop';
+      const isAndroid = !!device && vp === 'mobile';
+      const useWebkit = !isAndroid && vp === 'mobile' && !!webkit && (mobileEngine === 'webkit' || mobileEngine === 'both');
+      const engine = isAndroid ? 'android-cdp' : (useWebkit ? 'webkit' : 'chromium');
+      const vpProfile = isAndroid ? profileFor('mobile', 'android-cdp') : profileFor(vp, engine);
+      const safeId = sc.id.replace(/[^A-Za-z0-9_-]/g, '_');
+      let context = null;
+      let page = null;
+      let routeHandle = null;
+      let netHandle = null;
+      try {
+        if (isAndroid) {
+          page = await device.newPage();
+          context = device.context;
+          await applyClock(page, clock);
+        } else {
+          if (useWebkit) {
+            if (!webkitBrowser) webkitBrowser = await webkit.launch();
+            context = await webkitBrowser.newContext({ ...contextOptions(vpProfile), serviceWorkers: 'block' });
+          } else {
+            if (!browser) browser = await chromium.launch();
+            context = await browser.newContext({ ...contextOptions(vpProfile), serviceWorkers: 'block' });
+          }
+          await applyClock(context, clock);
+          page = await context.newPage();
+        }
+        const pageErrors = [], consoleErrors = [];
+        page.on('pageerror', (e) => pageErrors.push(e.message));
+        page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+
+        const urlToVisit = sc.url ? new URL(sc.url, baseUrl).href : baseUrl;
+        routeHandle = await applyFaultRoutes(page, sc.routes);
+        if (sc.network === 'slow-3g') netHandle = await applyFaultNetwork(page, context, sc.network);
+        await page.goto(urlToVisit, { waitUntil: 'load', timeout: 30000 }).catch((e) => pageErrors.push(`goto: ${e.message}`));
+        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+
+        const defects = [];
+        if (sc.formSubmit) {
+          const fills = Array.isArray(sc.formSubmit.fill) ? sc.formSubmit.fill : [];
+          const filled = [];
+          for (const f of fills) {
+            const { value, ...target } = f;
+            const L = locate(page, target);
+            await assertSafe(L, 'fill');
+            await L.fill(String(value ?? ''), { timeout: 5000 });
+            const got = await L.inputValue({ timeout: 2000 }).catch(() => null);
+            if (got === String(value ?? '')) filled.push({ target, value: String(value ?? ''), desc: describeTarget(target) });
+          }
+          if (sc.network === 'offline') netHandle = await applyFaultNetwork(page, context, sc.network);
+          if (sc.formSubmit.submit) {
+            const S = locate(page, sc.formSubmit.submit);
+            await assertSafe(S, 'click');
+            await tapOrClick(S, { timeout: 5000 }, !!vpProfile.hasTouch);
+          }
+          if (sc.settleMs > 0) await page.waitForTimeout(sc.settleMs);
+          for (const item of filled) {
+            const L = locate(page, item.target);
+            const stillVisible = await L.isVisible().catch(() => false);
+            if (!stillVisible) continue;
+            const afterVal = await L.inputValue({ timeout: 2000 }).catch(() => null);
+            if (item.value !== '' && afterVal === '') {
+              defects.push({
+                id: 'ERR-FORM-WIPE',
+                domain: 'STATES',
+                severity: 'P1',
+                selector: item.desc,
+                detail: `Form input ${item.desc} was wiped from ${JSON.stringify(item.value)} to "" after submit under fault "${sc.id}"`,
+              });
+            }
+          }
+        } else {
+          if (sc.network === 'offline') netHandle = await applyFaultNetwork(page, context, sc.network);
+          if (sc.settleMs > 0) await page.waitForTimeout(sc.settleMs);
+        }
+
+        const shotPath = path.join(outDir, `fault-${safeId}.png`);
+        await page.screenshot({ path: shotPath, animations: 'disabled', caret: 'hide', ...(vpProfile.deviceScaleFactor > 1 ? { scale: 'css' } : {}) }).catch(() => {});
+        const checkRes = await runPageChecks(page, {
+          checks: FAULT_CHECKS,
+          isMobile: !!vpProfile.isMobile,
+          hasTouch: !!vpProfile.hasTouch,
+          engine,
+        }).catch(() => ({ defects: [] }));
+        for (const d of checkRes?.defects || []) {
+          defects.push({ ...d, domain: d.domain || 'STATES' });
+        }
+        results.push({
+          id: sc.id,
+          label: sc.label,
+          viewport: vp,
+          engine,
+          network: sc.network,
+          routeHits: routeHandle.totalHits,
+          screenshot: path.basename(shotPath),
+          pageErrors: pageErrors.slice(0, 5),
+          consoleErrors: consoleErrors.slice(0, 5),
+          defects,
+        });
+      } finally {
+        if (netHandle) await netHandle.cleanup();
+        if (routeHandle) await routeHandle.cleanup();
+        if (isAndroid && page) await device.closePage(page);
+        else if (context) await context.close().catch(() => {});
+      }
+    }
+  } finally {
+    if (webkitBrowser) await webkitBrowser.close().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
+  }
+  return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -678,6 +996,11 @@ async function main(argv = process.argv.slice(2)) {
   const baseUrl = new URL(url).origin + '/';
   const clock = parseClock(argv);
   if (clock.error) { console.error(`[smoke-spec] ERROR: ${clock.error}`); return 1; }
+  const mobileFlags = parseMobileFlags(argv);
+  if (mobileFlags.error) { console.error(`[smoke-spec] ERROR: ${mobileFlags.error}`); return 1; }
+  const faultFlag = parseFaultFlag(argv);
+  if (faultFlag.error) { console.error(`[smoke-spec] ERROR: ${faultFlag.error}`); return 1; }
+  const mobileOpts = resolveMobileOptions(mobileFlags, session.data);
 
   const { errors, warnings } = validateStories(doc, inventory);
   if (!inventory) warnings.push(`no inventory at ${inventoryPath}: run probe-matrix.mjs first for coverage and inventory checks`);
@@ -688,7 +1011,9 @@ async function main(argv = process.argv.slice(2)) {
   const excludedList = [];
   for (const inv of Object.values(inventory?.viewports || {})) for (const c of inv.classes || []) if (c.excluded) for (const r of c.representatives) excludedList.push(`${r.selector} "${r.name}" (${c.excluded})`);
   const excluded = [...new Set(excludedList)];
-  const summary = { stories: doc.stories.length, clock: clockLabel(clock.iso), warnings, excluded: excluded.slice(0, 10) };
+  const toolStatus = {};
+  const effectiveEngine = mobileOpts.device ? 'android-cdp' : mobileOpts.mobileEngine;
+  const summary = { stories: doc.stories.length, clock: clockLabel(clock.iso), mobileEngine: effectiveEngine, warnings, excluded: excluded.slice(0, 10) };
   // Clock parity: the probe's captures and the stories should see the same "now".
   const probeClock = (await readJson(path.join(PATHS.latest, 'probe.json')))?.clock;
   if (probeClock && probeClock !== clockLabel(clock.iso)) {
@@ -703,14 +1028,63 @@ async function main(argv = process.argv.slice(2)) {
       return 2;
     }
     const req = createRequire(path.join(SKILL_DIR, 'package.json'));
-    const { chromium } = req('playwright');
-    const checkpointDir = path.join(PATHS.latest, 'checkpoints');
-    await fs.rm(checkpointDir, { recursive: true, force: true }); // checkpoints belong to this run only
-    const stories = await runStories(doc, { baseUrl, chromium, clock: clock.iso, checkpointDir });
-    runResults = { ranAt: new Date().toISOString(), url: redactUrl(url), clock: clockLabel(clock.iso), stories };
-    const cps = stories.flatMap((st) => st.checkpoints);
-    if (cps.length) await fs.writeFile(path.join(checkpointDir, 'index.json'), JSON.stringify(cps, null, 2));
+    const pw = req('playwright');
+    const { chromium } = pw;
+    let webkit = null;
+    if (!mobileOpts.device && (mobileOpts.mobileEngine === 'webkit' || mobileOpts.mobileEngine === 'both')) {
+      const wk = await webkitStatus(pw);
+      if (wk.installed) webkit = pw.webkit;
+      else {
+        console.error(`[smoke-spec] WARN: WebKit is not installed (${wk.reason || 'binary missing'}); degrading gracefully to Chromium. Install with:\n  ${webkitInstallHint(SKILL_DIR)}`);
+        toolStatus['mobile-webkit'] = WEBKIT_SKIPPED;
+      }
+    }
+    let bridge = null;
+    try {
+      if (mobileOpts.device) {
+        try {
+          bridge = await openDeviceBridge({
+            url,
+            android: mobileOpts.android,
+            cdp: mobileOpts.cdp,
+            serial: mobileOpts.serial,
+            chromium,
+            log: (m) => console.error(`[smoke-spec] ${m}`),
+          });
+          toolStatus['android-cdp'] = `CONNECTED (${bridge.serial || redactUrl(bridge.cdpUrl)})`;
+        } catch (err) {
+          console.error(`[smoke-spec] ERROR: ${formatBridgeError(err)}`);
+          return 1;
+        }
+      }
+      const checkpointDir = path.join(PATHS.latest, 'checkpoints');
+      await fs.rm(checkpointDir, { recursive: true, force: true }); // checkpoints belong to this run only
+      const stories = await runStories(doc, {
+        baseUrl, chromium, webkit, mobileEngine: mobileOpts.mobileEngine, device: bridge, clock: clock.iso, checkpointDir,
+      });
+      let faults = null;
+      if (faultFlag.faults) {
+        const scenarios = await loadFaultManifest(faultFlag.faults);
+        faults = await runFaultScenarios(scenarios, {
+          baseUrl, chromium, webkit, mobileEngine: mobileOpts.mobileEngine, device: bridge, clock: clock.iso, outDir: PATHS.latest,
+        });
+      }
+      runResults = {
+        ranAt: new Date().toISOString(),
+        url: redactUrl(url),
+        clock: clockLabel(clock.iso),
+        mobileEngine: effectiveEngine,
+        ...(Object.keys(toolStatus).length ? { toolStatus } : {}),
+        stories,
+        ...(faults ? { faults } : {}),
+      };
+      const cps = stories.flatMap((st) => st.checkpoints);
+      if (cps.length) await fs.writeFile(path.join(checkpointDir, 'index.json'), JSON.stringify(cps, null, 2));
+    } finally {
+      if (bridge) await bridge.close();
+    }
   }
+  if (Object.keys(toolStatus).length) summary.toolStatus = toolStatus;
   const coverage = computeCoverage(doc, inventory, runResults);
   await fs.mkdir(PATHS.latest, { recursive: true });
   await fs.writeFile(path.join(PATHS.latest, 'coverage.md'), coverageMarkdown(coverage));
@@ -726,6 +1100,7 @@ async function main(argv = process.argv.slice(2)) {
     const perf = runResults.stories.filter((s) => s.perf && typeof s.perf === 'object' && s.perf.severity).map((s) => `${s.perf.severity} ${s.id} step ${s.perf.step}: ${s.perf.durationMs}ms (${s.perf.culprit})`);
     if (perf.length) summary.perf = perf;
     if (runResults.stories.some((s) => s.perf === 'UNSUPPORTED')) summary.perfStatus = 'UNSUPPORTED (no long-animation-frame in this Chromium)';
+    if (runResults.faults) summary.faults = runResults.faults.map((f) => ({ id: f.id, network: f.network, routeHits: f.routeHits, defects: f.defects.map((d) => d.id) }));
   }
 
   if (argv.includes('--emit')) {

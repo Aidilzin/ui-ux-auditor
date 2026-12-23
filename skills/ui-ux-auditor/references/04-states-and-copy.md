@@ -19,3 +19,18 @@ Every interactive surface must handle:
 - **Form Labels:** Persistent visible `<label>` on every field. Placeholders show format examples ending in `…`, never replace labels. State constraints upfront in positive phrasing ("Use at least 8 characters").
 - **Zero Context Leakage:** Strip backend/stack jargon ("notifications", not "webhook config") and AI buzzwords (*elevate, supercharge, unleash, seamless, empower*).
 - **i18n Safety:** Use `Intl.DateTimeFormat` / `Intl.NumberFormat`, complete translatable strings (no concatenation), and `translate="no"` on brand/code tokens.
+
+## 3. Automated Fault-Injection Verification (`--faults <path|offline>`)
+`assets/state-matrix.template.json` includes a reusable `"faults"` manifest covering `api-500` (HTTP 500), `api-429` (rate limit), `api-empty` (empty/null data), `api-stale` (stale snapshot), `offline`, and `slow-3g`. Pass it (or the built-in `--faults offline` preset) to both runners on `LOCAL` targets (or `NON-LOCAL` only with `--allow-non-local`):
+
+```bash
+node <skill>/scripts/probe-matrix.mjs http://localhost:5173 --faults .audit/state-matrix.json
+node <skill>/scripts/probe-matrix.mjs http://localhost:5173 --faults offline
+node <skill>/scripts/smoke-spec.mjs --run --faults .audit/state-matrix.json
+```
+
+All four checks emit under domain **`STATES`**:
+- **`ERR-RAW-LEAK` (P1):** Visible `NaN`, `undefined`, `[object Object]`, JS stack traces, or raw JSON payloads in error/degraded states.
+- **`ERR-STUCK-LOADING` (P1):** Spinners, skeletons, `aria-busy="true"`, or "Loading…" left active with no error or empty fallback after settlement.
+- **`ERR-NO-RECOVERY` (P2):** Error banners lacking an actionable recovery control (`Retry`, `Reload`, `Back`, `Dismiss`, etc.) or clipped/overlapping fixed chrome.
+- **`ERR-FORM-WIPE` (P1, `smoke-spec.mjs`):** Form submission failures that wipe filled visible input values to `""` instead of preserving user input.

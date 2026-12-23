@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fault states bad fixture</title>
+<style>
+  body { margin: 0; padding: 16px; font: 16px/1.5 system-ui, sans-serif; background: #ffffff; color: #0f172a; }
+  .error-banner { padding: 12px 16px; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; margin: 12px 0; }
+  .spinner { display: inline-flex; align-items: center; gap: 8px; padding: 12px; background: #f1f5f9; }
+  button, input { font-size: 16px; min-height: 44px; }
+  form { display: flex; flex-direction: column; gap: 12px; max-width: 360px; margin-top: 16px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Dashboard</h1>
+    <div id="content"></div>
+    <div id="loading" class="spinner hidden" aria-busy="true" role="progressbar">Loading items...</div>
+    <form id="note-form" class="hidden">
+      <label for="note">Note</label>
+      <input id="note" name="note" type="text" placeholder="Write a note">
+      <button type="submit" id="save">Save</button>
+    </form>
+  </main>
+  <script>
+    const mode = new URLSearchParams(location.search).get('mode') || 'leak';
+    const content = document.getElementById('content');
+    const loading = document.getElementById('loading');
+    const form = document.getElementById('note-form');
+
+    if (mode === 'stuck') {
+      loading.classList.remove('hidden');
+      fetch('/api/items').catch(() => { /* intentionally leaves spinner running forever */ });
+    } else if (mode === 'norecovery') {
+      fetch('/api/items').then((r) => {
+        if (!r.ok) content.innerHTML = '<div role="alert" class="error-banner">Unable to load dashboard items right now.</div>';
+        else content.textContent = 'Loaded items';
+      }).catch(() => {
+        content.innerHTML = '<div role="alert" class="error-banner">Unable to load dashboard items right now.</div>';
+      });
+    } else if (mode === 'form') {
+      form.classList.remove('hidden');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const res = await fetch('/api/save', { method: 'POST', body: JSON.stringify({ note: form.note.value }), headers: { 'content-type': 'application/json' } });
+          if (!res.ok) {
+            form.reset(); // ERR-FORM-WIPE: wipes the user's input on failed submit
+            content.innerHTML = '<div role="alert" class="error-banner">Save failed <button type="button" onclick="location.reload()">Retry</button></div>';
+          }
+        } catch {
+          form.reset();
+          content.innerHTML = '<div role="alert" class="error-banner">Network error <button type="button" onclick="location.reload()">Retry</button></div>';
+        }
+      });
+    } else {
+      // mode === 'leak'
+      fetch('/api/items').then(async (r) => {
+        const text = await r.text();
+        if (!r.ok) {
+          content.innerHTML = '<p id="raw">TypeError: Cannot read properties of undefined — [object Object] — total: NaN — ' + text.replace(/</g, '&lt;') + '</p>';
+        } else {
+          content.textContent = 'Loaded items';
+        }
+      }).catch((err) => {
+        content.innerHTML = '<p id="raw">TypeError: ' + err.message + ' — [object Object] — NaN</p>';
+      });
+    }
+  </script>
+</body>
+</html>

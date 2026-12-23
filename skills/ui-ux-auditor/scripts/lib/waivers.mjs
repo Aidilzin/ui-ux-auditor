@@ -7,7 +7,8 @@
  *   ] }
  *
  * - `id` is an exact ID or a glob (`SLOP-*`). `path` globs static findings' file; `location` globs any finding's location.
- *   A waiver with neither matches the ID everywhere.
+ *   Optional `engine` (e.g. `webkit`, `chromium`, `android-cdp`) and `viewport` (e.g. `mobile`, `mobile-webkit`) scope
+ *   a waiver to matching engine/viewport findings. A waiver with none of these matches the ID everywhere.
  * - `reason` is mandatory: a waiver without one is ignored (and reported), like DEFERRED without a rationale.
  * - P0 findings are never waivable by file: use set-status.mjs --status DEFERRED --rationale instead.
  * - Paths are compared POSIX-style: `\` is normalized to `/` on both sides, so Windows paths match.
@@ -41,7 +42,7 @@ export function globToRegExp(glob) {
 export const globMatch = (glob, value) => globToRegExp(glob).test(toPosix(value));
 
 /**
- * @returns {Promise<{ waivers: Array<{id:string, path?:string, location?:string, reason:string}>, invalid: string[] }>}
+ * @returns {Promise<{ waivers: Array<{id:string, path?:string, location?:string, engine?:string, viewport?:string, reason:string}>, invalid: string[] }>}
  */
 export async function loadWaivers(root = projectRoot()) {
   const doc = await readJson(path.join(root, WAIVER_FILE));
@@ -50,13 +51,20 @@ export async function loadWaivers(root = projectRoot()) {
   for (const [i, w] of (Array.isArray(doc.waivers) ? doc.waivers : []).entries()) {
     if (!w || typeof w.id !== 'string' || !w.id.trim()) { out.invalid.push(`waivers[${i}]: missing "id"`); continue; }
     if (typeof w.reason !== 'string' || !w.reason.trim()) { out.invalid.push(`waivers[${i}] (${w.id}): missing "reason"; ignored`); continue; }
-    out.waivers.push({ id: w.id, ...(w.path ? { path: toPosix(w.path) } : {}), ...(w.location ? { location: String(w.location) } : {}), reason: w.reason.trim() });
+    out.waivers.push({
+      id: w.id,
+      ...(w.path ? { path: toPosix(w.path) } : {}),
+      ...(w.location ? { location: String(w.location) } : {}),
+      ...(w.engine ? { engine: String(w.engine).trim() } : {}),
+      ...(w.viewport ? { viewport: String(w.viewport).trim() } : {}),
+      reason: w.reason.trim(),
+    });
   }
   return out;
 }
 
 /**
- * First waiver matching a finding, or null. `finding` = { id, severity, file?, location? }.
+ * First waiver matching a finding, or null. `finding` = { id, severity, file?, location?, engine?, viewport?, viewports? }.
  */
 export function findWaiver(waivers, finding) {
   if (!finding || finding.severity === 'P0') return null;
@@ -65,6 +73,11 @@ export function findWaiver(waivers, finding) {
     if (!globMatch(w.id, finding.id)) continue;
     if (w.path && !(file !== null && globMatch(w.path, file)) && !(finding.location && globMatch(w.path, String(finding.location).replace(/:\d+(?::\d+)?$/, '')))) continue;
     if (w.location && !globMatch(w.location, finding.location ?? '')) continue;
+    if (w.engine && !globMatch(w.engine, finding.engine ?? '')) continue;
+    if (w.viewport) {
+      const vps = Array.isArray(finding.viewports) ? finding.viewports : (finding.viewport ? [finding.viewport] : []);
+      if (!vps.some((vp) => globMatch(w.viewport, vp))) continue;
+    }
     return w;
   }
   return null;

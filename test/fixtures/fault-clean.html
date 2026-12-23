@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fault states clean fixture</title>
+<style>
+  body { margin: 0; padding: 16px; font: 16px/1.5 system-ui, sans-serif; background: #ffffff; color: #0f172a; }
+  .error-banner { padding: 16px; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; border-radius: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .error-banner button { min-width: 48px; min-height: 44px; padding: 8px 16px; font-size: 16px; background: #991b1b; color: #ffffff; border: 0; border-radius: 6px; cursor: pointer; }
+  .empty-state { padding: 16px; background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; border-radius: 8px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Stations</h1>
+    <div id="loading" class="hidden" aria-busy="false"></div>
+    <div id="status"></div>
+    <ul id="list"></ul>
+  </main>
+  <script>
+    const status = document.getElementById('status');
+    const list = document.getElementById('list');
+    function showError(msg) {
+      status.innerHTML = '';
+      const box = document.createElement('div');
+      box.setAttribute('role', 'alert');
+      box.className = 'error-banner';
+      const p = document.createElement('span');
+      p.textContent = msg;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Retry';
+      btn.addEventListener('click', load);
+      box.append(p, btn);
+      status.appendChild(box);
+    }
+    async function load() {
+      status.textContent = '';
+      list.innerHTML = '';
+      try {
+        const res = await fetch('/api/items');
+        if (res.status === 429) {
+          showError('Too many requests. Please wait a moment and try again.');
+          return;
+        }
+        if (!res.ok) {
+          showError('Unable to load stations right now. Please try again.');
+          return;
+        }
+        const data = await res.json();
+        if (!Array.isArray(data) || data.length === 0) {
+          status.innerHTML = '<div class="empty-state" data-empty>No stations available yet.</div>';
+          return;
+        }
+        for (const item of data) {
+          const li = document.createElement('li');
+          li.textContent = item.name || 'Station';
+          list.appendChild(li);
+        }
+      } catch {
+        showError('You appear to be offline. Check your connection and retry.');
+      }
+    }
+    load();
+  </script>
+</body>
+</html>

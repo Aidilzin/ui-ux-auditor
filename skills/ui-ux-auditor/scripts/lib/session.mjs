@@ -11,6 +11,12 @@ import { fileURLToPath } from 'node:url';
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // sessions auto-expire after 12h (crash recovery)
 /** Target audiences (preflight --audience); score-evidence.mjs calibrates CX-* severities by it. */
 export const AUDIENCES = ['general-public', 'prosumer', 'technical-specialist'];
+/**
+ * Mobile runtime engine (--mobile-engine on preflight / probe-matrix / smoke-spec; persisted as session.mobileEngine).
+ *   chromium: every viewport on Chromium (default) · webkit: mobile viewports on WebKit (iPhone Safari profile)
+ *   both: Chromium everywhere + an extra `mobile-webkit` viewport. Missing WebKit degrades to Chromium.
+ */
+export const MOBILE_ENGINES = ['chromium', 'webkit', 'both'];
 
 export function projectRoot() {
   return path.resolve(process.env.UI_AUDIT_ROOT || process.env.CLAUDE_PROJECT_DIR || process.cwd());

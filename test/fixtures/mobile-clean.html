@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>Mobile clean control fixture</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #ffffff; color: #0f172a; }
+  #shell { min-height: 100vh; min-height: 100dvh; padding: calc(56px + env(safe-area-inset-top)) 16px calc(72px + env(safe-area-inset-bottom)); box-sizing: border-box; }
+  #top { position: fixed; top: 0; left: 0; right: 0; height: calc(56px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); background: #1e293b; color: #f8fafc; z-index: 10; box-sizing: border-box; }
+  #top h1 { margin: 0; padding: 12px 16px; font-size: 20px; }
+  #dock { position: fixed; bottom: 0; left: 0; right: 0; height: calc(64px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); background: #1e293b; z-index: 10; box-sizing: border-box; display: flex; gap: 8px; align-items: center; padding-left: 16px; }
+  #dock a { display: inline-flex; align-items: center; justify-content: center; min-width: 48px; min-height: 48px; padding: 0 12px; color: #f8fafc; }
+  form.search { display: flex; gap: 8px; margin: 16px 0; }
+  form.search input { flex: 1; font-size: 16px; height: 48px; padding: 0 12px; box-sizing: border-box; }
+  form.search button { min-width: 48px; height: 48px; }
+  #rail { display: flex; gap: 12px; overflow-x: auto; overscroll-behavior: contain; touch-action: manipulation; margin: 16px 0; }
+  #rail .chip { flex: 0 0 220px; height: 56px; background: #e2e8f0; padding: 12px; box-sizing: border-box; }
+  #draw { display: block; width: 300px; height: 120px; background: #f1f5f9; border: 1px solid #64748b; touch-action: none; overscroll-behavior: contain; }
+  .tip { position: relative; display: inline-block; margin: 16px 0; }
+  .tip button { min-width: 48px; min-height: 48px; }
+  .tip .bubble { display: none; position: absolute; left: 0; top: 52px; width: 200px; padding: 8px; background: #1e293b; color: #f8fafc; }
+  .tip:hover .bubble, .tip:focus-within .bubble, .tip.open .bubble { display: block; }
+  .actions { display: flex; gap: 8px; margin: 16px 0; }
+  .actions button { min-width: 48px; min-height: 48px; }
+  button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #0369a1; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <header id="top"><h1>Clean mobile</h1></header>
+  <div id="shell">
+    <main>
+      <form class="search" onsubmit="return false">
+        <input id="q" type="text" name="q" placeholder="Search stations" aria-label="Search stations">
+        <button type="submit" aria-label="Search">Go</button>
+      </form>
+      <div id="rail" aria-label="Recent stations">
+        <div class="chip">Station one</div><div class="chip">Station two</div><div class="chip">Station three</div>
+        <div class="chip">Station four</div><div class="chip">Station five</div>
+      </div>
+      <canvas id="draw" width="300" height="120" role="img" aria-label="Sketch pad"></canvas>
+      <div class="tip" id="tip"><button type="button" aria-label="Help" aria-expanded="false" onclick="this.parentNode.classList.toggle('open'); this.setAttribute('aria-expanded', this.parentNode.classList.contains('open'))">?</button><div class="bubble">Tap the button to toggle this explanation</div></div>
+      <div class="actions"><button type="button" aria-label="Previous">&lt;</button><button type="button" aria-label="Next">&gt;</button></div>
+    </main>
+  </div>
+  <footer id="dock"><nav aria-label="Primary"><a href="#home">Home</a><a href="#map">Map</a></nav></footer>
+</body>
+</html>

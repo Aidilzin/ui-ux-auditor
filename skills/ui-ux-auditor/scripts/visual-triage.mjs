@@ -147,6 +147,28 @@ function maskFor(width, height, ...maskLists) {
   return any ? mask : undefined;
 }
 
+/** Scale factor from CSS pixels (boxes.json / probe context) to PNG pixel dimensions. */
+export function coordScale(imgW, imgH, meta) {
+  const cw = meta?.cssWidth;
+  const ch = meta?.cssHeight;
+  if (!(Number.isFinite(imgW) && imgW > 0 && Number.isFinite(imgH) && imgH > 0)) return { sx: 1, sy: 1 };
+  const sx = Number.isFinite(cw) && cw > 0 ? imgW / cw : 1;
+  const sy = Number.isFinite(ch) && ch > 0 ? imgH / ch : 1;
+  return { sx, sy };
+}
+
+/** Scale a box/mask/sample from CSS pixels into PNG pixel space. */
+export function scaleBox(box, sx, sy) {
+  if (!box || (sx === 1 && sy === 1)) return box;
+  return {
+    ...box,
+    x: Math.round(box.x * sx),
+    y: Math.round(box.y * sy),
+    width: box.width > 0 ? Math.max(1, Math.round(box.width * sx)) : 0,
+    height: box.height > 0 ? Math.max(1, Math.round(box.height * sy)) : 0,
+  };
+}
+
 export async function triage({ beforeDir, afterDir, diff }) {
   const outRoot = path.join(afterDir, 'triage');
   await fs.rm(outRoot, { recursive: true, force: true });
@@ -171,7 +193,17 @@ export async function triage({ beforeDir, afterDir, diff }) {
       continue;
     }
     const { width, height } = after;
-    const mask = maskFor(width, height, beforeBoxes?.[name]?.masks || [], afterBoxes?.[name]?.masks || []);
+    const metaFor = (boxEntry, probeEntry) => {
+      if (boxEntry?.cssWidth > 0 && boxEntry?.cssHeight > 0) return boxEntry;
+      const c = probeEntry?.viewports?.[name]?.context;
+      if (c?.width > 0 && c?.height > 0) return { cssWidth: c.width, cssHeight: c.height, deviceScaleFactor: c.deviceScaleFactor };
+      return null;
+    };
+    const bScale = coordScale(width, height, metaFor(beforeBoxes?.[name], beforeProbe));
+    const aScale = coordScale(width, height, metaFor(afterBoxes?.[name], afterProbe));
+    const beforeMasks = (beforeBoxes?.[name]?.masks || []).map((m) => scaleBox(m, bScale.sx, bScale.sy));
+    const afterMasks = (afterBoxes?.[name]?.masks || []).map((m) => scaleBox(m, aScale.sx, aScale.sy));
+    const mask = maskFor(width, height, beforeMasks, afterMasks);
     const output = { data: new Uint8Array(width * height * 4), width, height };
     const res = diff(before, after, { threshold: 0.1, antialiasing: true, ...(mask ? { mask } : {}), output, render: { background: 'transparent' } });
     if (res.count < NOISE_FLOOR_PX) {
@@ -182,8 +214,14 @@ export async function triage({ beforeDir, afterDir, diff }) {
     const changed = new Uint8Array(width * height);
     for (let i = 0, p = 0; p < changed.length; i += 4, p++) changed[p] = output.data[i + 3] && output.data[i] === 255 && output.data[i + 1] === 0 ? 1 : 0;
     const { regions, truncated } = findRegions(changed, width, height);
-    const boxes = [...(afterBoxes?.[name]?.boxes || []), ...(beforeBoxes?.[name]?.boxes || [])];
-    const samples = [...defectSamplesFor(afterProbe, name), ...defectSamplesFor(beforeProbe, name)];
+    const boxes = [
+      ...(afterBoxes?.[name]?.boxes || []).map((b) => scaleBox(b, aScale.sx, aScale.sy)),
+      ...(beforeBoxes?.[name]?.boxes || []).map((b) => scaleBox(b, bScale.sx, bScale.sy)),
+    ];
+    const samples = [
+      ...defectSamplesFor(afterProbe, name).map((s) => scaleBox(s, aScale.sx, aScale.sy)),
+      ...defectSamplesFor(beforeProbe, name).map((s) => scaleBox(s, bScale.sx, bScale.sy)),
+    ];
     const dir = path.join(outRoot, name);
     await fs.mkdir(dir, { recursive: true });
     const outRegions = [];

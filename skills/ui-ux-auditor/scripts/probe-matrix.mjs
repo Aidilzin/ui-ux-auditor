@@ -3,6 +3,7 @@
  * Zero-VLM Deterministic UI/UX Probe Engine (Playwright + direct CDPSession).
  *
  * Usage: node scripts/probe-matrix.mjs <url> [--out .audit/artifacts/latest] [--api-glob "**\/api/**"] [--allow-non-local] [--clock <iso>]
+ *        [--mobile-engine <chromium|webkit|both>] [--android] [--cdp <url>] [--serial <device-id>]
  *
  * Clock: real time by default. `--clock <iso>` freezes Date at that instant; pass the same flag to smoke-spec.mjs
  * so story read-backs see the same "now" (probe.json records `clock`).
@@ -18,12 +19,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { PATHS, SKILL_DIR } from './lib/session.mjs';
+import { PATHS, SKILL_DIR, readSession } from './lib/session.mjs';
 import { classifyTarget, redactDeep, redactUrl } from './lib/target.mjs';
 import { decodePng } from './lib/png.mjs';
 import { DESTRUCTIVE_HREF_SRC, DESTRUCTIVE_NAME_SRC, TOGGLE_ROLES } from './lib/safety.mjs';
 import { applyClock, clockLabel, parseClock } from './lib/clock.mjs';
-import { REST_CHECKS, runPageChecks } from './lib/page-checks.mjs';
+import * as PC from './lib/page-checks.mjs';
+import {
+  DEFAULT_FAULT_CHECKS, FAULT_VALUE_FLAGS, MOBILE_VALUE_FLAGS, WEBKIT_SKIPPED,
+  applyFaultNetwork, applyFaultRoutes, collectSecureContext, contextOptions, dynamicChromePass,
+  loadFaultManifest, noCdpContrast, parseFaultFlag, parseMobileFlags, planViewports,
+  readContext, resolveMobileOptions, softKeyboardPass, webkitInstallHint, webkitStatus,
+} from './lib/mobile-runtime.mjs';
+import { formatBridgeError, openDeviceBridge } from './lib/android-bridge.mjs';
+
+const REST_CHECKS = PC.REST_CHECKS;
+const MOBILE_CHECKS = Array.isArray(PC.MOBILE_CHECKS) ? PC.MOBILE_CHECKS : [];
+const FAULT_CHECKS = Array.isArray(PC.FAULT_CHECKS) ? PC.FAULT_CHECKS : [...DEFAULT_FAULT_CHECKS];
+const MOBILE_CHECK_SET = new Set(MOBILE_CHECKS);
+const runPageChecks = PC.runPageChecks;
 
 export { decodePng }; // re-exported for existing callers/tests
 
@@ -32,9 +46,10 @@ const req = createRequire(path.join(SKILL_DIR, 'package.json'));
 
 const IS_MAIN = !!process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 const args = IS_MAIN ? process.argv.slice(2) : [];
-const targetUrl = args.find((a, i) => !a.startsWith('--') && !['--out', '--api-glob', '--clock'].includes(args[i - 1]));
+const VALUE_FLAGS = ['--out', '--api-glob', '--clock', ...MOBILE_VALUE_FLAGS, ...FAULT_VALUE_FLAGS];
+const targetUrl = args.find((a, i) => !a.startsWith('--') && !VALUE_FLAGS.includes(args[i - 1]));
 if (IS_MAIN && !targetUrl) {
-  console.error('Usage: node scripts/probe-matrix.mjs <url> [--out <dir>] [--api-glob <pattern>] [--allow-non-local] [--clock <iso>]');
+  console.error('Usage: node scripts/probe-matrix.mjs <url> [--out <dir>] [--api-glob <pattern>] [--allow-non-local] [--clock <iso>] [--mobile-engine chromium|webkit|both] [--android] [--cdp <url>] [--serial <device-id>] [--faults <path|offline>]');
   process.exit(1);
 }
 const clock = parseClock(args);
@@ -42,18 +57,20 @@ if (IS_MAIN && clock.error) {
   console.error(`[probe-matrix] ERROR: ${clock.error}`);
   process.exit(1);
 }
+const mobileFlags = parseMobileFlags(args);
+if (IS_MAIN && mobileFlags.error) {
+  console.error(`[probe-matrix] ERROR: ${mobileFlags.error}`);
+  process.exit(1);
+}
+const faultFlag = parseFaultFlag(args);
+if (IS_MAIN && faultFlag.error) {
+  console.error(`[probe-matrix] ERROR: ${faultFlag.error}`);
+  process.exit(1);
+}
 const getArg = (flag, fallback) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : fallback; };
 const outDir = getArg('--out', PATHS.latest);
 const apiGlob = getArg('--api-glob', '**/api/**');
 const allowNonLocal = args.includes('--allow-non-local');
-
-const VIEWPORTS = [
-  { name: 'desktop', width: 1440, height: 900, isMobile: false },
-  { name: 'tablet', width: 768, height: 1024, isMobile: false },
-  { name: 'mobile', width: 390, height: 844, isMobile: true },
-  { name: 'reflow320', width: 320, height: 800, isMobile: true }, // WCAG 1.4.10 Reflow
-  { name: 'landscape', width: 667, height: 375, isMobile: true }, // short landscape: header/dock collisions
-];
 
 // ---------------------------------------------------------------------------
 // Dual contrast math: WCAG 2.2 + APCA (0.98G-4g constants)
@@ -84,10 +101,80 @@ export function apcaLc(fg, bg) {
 const blend = (fg, bg) => (fg.a >= 1 ? fg : { r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
 
 // ---------------------------------------------------------------------------
+// Pure helpers: DPR normalization, volatile badge names, map marker spacing
+// ---------------------------------------------------------------------------
+/**
+ * Normalize DOMSnapshot physical-px bounds to CSS px for fractional DPRs (2.625, 2.75, 3.5).
+ * When dpr is supplied, only scale when rootWidth/cssViewportWidth plausibly matches dpr so
+ * CSS horizontal overflow on desktop/emulation is never misread as physical-pixel scaling.
+ */
+export function computeBoundScale(rootWidth, cssViewportWidth, dpr = undefined) {
+  if (!Number.isFinite(rootWidth) || rootWidth <= 0 || !Number.isFinite(cssViewportWidth) || cssViewportWidth <= 0) return 1;
+  const ratio = rootWidth / cssViewportWidth;
+  if (ratio <= 1.15) return 1;
+  if (Number.isFinite(dpr) && dpr > 0) {
+    if (dpr <= 1.05) return 1;
+    return Math.abs(ratio - dpr) / dpr <= 0.15 ? ratio : 1;
+  }
+  return ratio;
+}
+
+/**
+ * Exempt ERG-SPACING pairs on mobile where both elements are map markers, or one is a map marker
+ * and the other is fixed/sticky UI chrome. Keeps chrome-to-chrome and toolbar spacing strict.
+ */
+export function isMapMarkerPair(aIsMarker, aIsFixedChrome, bIsMarker, bIsFixedChrome) {
+  if (aIsMarker && bIsMarker) return true;
+  if (aIsMarker && bIsFixedChrome) return true;
+  if (bIsMarker && aIsFixedChrome) return true;
+  return false;
+}
+
+const VOLATILE_SKIP_YEAR = /^(19|20)\d{2}$/;
+const VOLATILE_ORDINAL_NOUN = /\b(step|page|chapter|part|phase|tier|version|fig|slide|option|item|row|col|heading|level|section|tab|slot|column|week|day|month)\s*$/i;
+
+/**
+ * Detect live numeric badge counts in accessible names (e.g. "Alerts (10)", "Alerts 10",
+ * "3 unread", "Inbox [4]", "Messages • 12") while ignoring years like "2026" or plain labels.
+ * @returns {{ volatile: boolean, baseName: string, suggestion?: string }}
+ */
+export function detectVolatileBadgeName(name) {
+  const raw = String(name ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return { volatile: false, baseName: '' };
+  const make = (baseName) => {
+    const clean = baseName.replace(/\s+/g, ' ').trim();
+    return {
+      volatile: true,
+      baseName: clean,
+      suggestion: `Use within + baseName ${JSON.stringify(clean)} without exact: true`,
+    };
+  };
+
+  // 1) Trailing parenthesized/bracketed count: "Alerts (10)", "Inbox [4]", "Messages (99+)"
+  let m = raw.match(/^(.+?)\s*[(\[]\s*(\d{1,5})\s*\+?[)\]]\s*$/);
+  if (m && /[A-Za-z]{2,}/.test(m[1]) && !VOLATILE_SKIP_YEAR.test(m[2])) return make(m[1]);
+
+  // 2) Trailing bullet/dash/pipe/colon + count: "Messages • 12", "Inbox · 3", "Alerts - 5"
+  m = raw.match(/^(.+?)\s*[•·\-–—|:]\s*(\d{1,4})\+?\s*$/);
+  if (m && /[A-Za-z]{2,}/.test(m[1]) && !VOLATILE_SKIP_YEAR.test(m[2])) return make(m[1]);
+
+  // 3) Leading count + label: "3 unread", "2 Danger", "12 alerts"
+  m = raw.match(/^(\d{1,4})\+?\s+([A-Za-z][A-Za-z0-9 '&/\-]*)$/);
+  if (m && !VOLATILE_SKIP_YEAR.test(m[1]) && /[A-Za-z]{2,}/.test(m[2])) return make(m[2]);
+
+  // 4) Trailing count after label: "Alerts 10", "Warnings 3", "Inbox 42"
+  m = raw.match(/^([A-Za-z][A-Za-z0-9 '&/\-]*?)\s+(\d{1,4})\+?\s*$/);
+  if (m && !VOLATILE_SKIP_YEAR.test(m[2]) && /[A-Za-z]{2,}/.test(m[1]) && !VOLATILE_ORDINAL_NOUN.test(m[1])) return make(m[1]);
+
+  return { volatile: false, baseName: raw };
+}
+
+// ---------------------------------------------------------------------------
 // In-page layout invariants (+ LAY-ALIGN)
 // ---------------------------------------------------------------------------
 async function runLayoutInvariants(page, vp) {
   return page.evaluate(({ isMobile }) => {
+    const exemptPair = (aM, aC, bM, bC) => (aM && bM) || (aM && bC) || (bM && aC);
     const defects = [];
     const census = { fontFamilies: new Set(), fontSizes: new Set(), nonGrayColors: new Set(), h1Count: 0 };
     const visible = (el) => el.offsetParent !== null || getComputedStyle(el).position === 'fixed';
@@ -236,10 +323,24 @@ async function runLayoutInvariants(page, vp) {
         detail: `Targets below 24x24px without the WCAG 2.5.8 spacing exception (24px circle overlaps a neighbour): ${brief(keep)}` });
     }
     if (isMobile) {
+      const MARKER_SEL = '.maplibregl-marker, .leaflet-marker-icon, [data-marker]';
+      const isMarker = (el) => !!el.closest?.(MARKER_SEL);
+      const isFixedChrome = (el) => {
+        for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+          const pos = getComputedStyle(n).position;
+          if (pos === 'fixed' || pos === 'sticky') return true;
+        }
+        return false;
+      };
+      const meta = targets.map((t) => {
+        const marker = isMarker(t.el);
+        return { marker, chrome: !marker && isFixedChrome(t.el) };
+      });
       const tight = [];
       for (let i = 0; i < targets.length; i++) for (let j = i + 1; j < targets.length; j++) {
         const a = targets[i], b = targets[j];
         if (related(a, b)) continue;
+        if (exemptPair(meta[i].marker, meta[i].chrome, meta[j].marker, meta[j].chrome)) continue;
         const dx = Math.max(0, a.r.left - b.r.right, b.r.left - a.r.right);
         const dy = Math.max(0, a.r.top - b.r.bottom, b.r.top - a.r.bottom);
         const gap = Math.hypot(dx, dy);
@@ -396,7 +497,7 @@ async function runLayoutInvariants(page, vp) {
 // Interactive inventory → equivalence classes (one representative per data state). Read-only.
 // ---------------------------------------------------------------------------
 export async function collectInventory(page) {
-  return page.evaluate(({ nameSrc, hrefSrc, toggleRoles }) => {
+  const res = await page.evaluate(({ nameSrc, hrefSrc, toggleRoles }) => {
     const NAME_RE = new RegExp(nameSrc, 'i');
     const HREF_RE = new RegExp(hrefSrc, 'i');
     const SEL = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [role="tab"], [role="switch"], ' +
@@ -586,6 +687,21 @@ export async function collectInventory(page) {
     const ambiguousNames = all.filter((o) => countIn(o.role, o.name, false) > 1).length;
     return { controls: total, ambiguousControls: ambiguousNames, classes: list };
   }, { nameSrc: DESTRUCTIVE_NAME_SRC, hrefSrc: DESTRUCTIVE_HREF_SRC, toggleRoles: TOGGLE_ROLES });
+  let volatileControls = 0;
+  for (const cls of res.classes || []) {
+    for (const rep of cls.representatives || []) {
+      const v = detectVolatileBadgeName(rep.name);
+      if (v.volatile) rep.volatileName = { baseName: v.baseName, suggestion: v.suggestion };
+    }
+    for (const m of cls.members || []) {
+      const v = detectVolatileBadgeName(m.name);
+      if (v.volatile) {
+        m.volatileName = { baseName: v.baseName, suggestion: v.suggestion };
+        volatileControls++;
+      }
+    }
+  }
+  return { ...res, volatileControls };
 }
 
 // ---------------------------------------------------------------------------
@@ -644,12 +760,16 @@ export function dominantBackground(img, fg) {
  * sibling layer (segmented-control thumbs, absolutely positioned pills, images) reads as a false
  * failure. Every failing sample is therefore re-checked against the rendered pixels under its text box.
  */
-async function runCdpContrastAudit(cdp, fallbackBg, maxPixelChecks = 60) {
-  const snap = await cdp.send('DOMSnapshot.captureSnapshot', {
-    computedStyles: ['color', 'background-color', 'font-size', 'font-weight', 'opacity'],
-    includeBlendedBackgroundColors: true,
-    includeTextColorOpacities: true,
-  });
+async function runCdpContrastAudit(cdp, fallbackBg, maxPixelChecks = 60, dpr = undefined) {
+  const [snap, metrics] = await Promise.all([
+    cdp.send('DOMSnapshot.captureSnapshot', {
+      computedStyles: ['color', 'background-color', 'font-size', 'font-weight', 'opacity'],
+      includeBlendedBackgroundColors: true,
+      includeTextColorOpacities: true,
+    }),
+    cdp.send('Page.getLayoutMetrics').catch(() => null),
+  ]);
+  const cssW = metrics?.cssLayoutViewport?.clientWidth || metrics?.layoutViewport?.clientWidth || 0;
   const strings = snap.strings;
   const out = { wcagFail: 0, apcaFail: 0, checked: 0, pixelCleared: 0, unverified: 0, samples: [] };
   const judge = (fg, bg, isLarge) => {
@@ -660,6 +780,10 @@ async function runCdpContrastAudit(cdp, fallbackBg, maxPixelChecks = 60) {
   let pixelChecks = 0;
   for (const doc of snap.documents) {
     const layout = doc.layout;
+    // Real Android Chrome returns DOMSnapshot layout.bounds in physical device pixels, while
+    // Page.captureScreenshot clip expects CSS pixels; normalize via computeBoundScale.
+    const rootW = layout.bounds?.[0]?.[2] || 0;
+    const boundScale = computeBoundScale(rootW, cssW, dpr);
     const blended = layout.blendedBackgroundColors || [];
     const opacities = layout.textColorOpacities || [];
     for (let i = 0; i < layout.nodeIndex.length; i++) {
@@ -682,7 +806,8 @@ async function runCdpContrastAudit(cdp, fallbackBg, maxPixelChecks = 60) {
 
       // Pixel verification of the failure.
       let bgSource = 'snapshot';
-      const [x, y, w, h] = layout.bounds?.[i] || [];
+      const [rx, ry, rw, rh] = layout.bounds?.[i] || [];
+      const x = rx / boundScale, y = ry / boundScale, w = rw / boundScale, h = rh / boundScale;
       if (pixelChecks < maxPixelChecks && w >= 4 && h >= 4) {
         pixelChecks++;
         try {
@@ -829,99 +954,215 @@ async function gotoSettled(page, url) {
 }
 
 async function main() {
-  const { chromium } = req('playwright');
+  const pw = req('playwright');
+  const { chromium } = pw;
   const axeMod = req('@axe-core/playwright');
   const AxeBuilder = axeMod.default ?? axeMod.AxeBuilder ?? axeMod;
   await fs.mkdir(outDir, { recursive: true });
-  const browser = await chromium.launch();
+  const session = await readSession();
+  const mobileOpts = resolveMobileOptions(mobileFlags, session.data);
+  const report = {
+    url: targetUrl,
+    timestamp: new Date().toISOString(),
+    clock: clockLabel(clock.iso),
+    mobileEngine: mobileOpts.device ? 'android-cdp' : mobileOpts.mobileEngine,
+    engines: [],
+    safety: null,
+    toolStatus: {},
+    viewports: {},
+    states: {},
+  };
+  const status = (key, value, reason) => { report.toolStatus[key] = reason ? `${value} (${reason})` : value; };
+
+  let webkitInstalled = false;
+  if (!mobileOpts.device && (mobileOpts.mobileEngine === 'webkit' || mobileOpts.mobileEngine === 'both')) {
+    const wk = await webkitStatus(pw);
+    webkitInstalled = wk.installed;
+    if (!wk.installed) {
+      console.error(`[probe-matrix] WARN: WebKit is not installed (${wk.reason || 'binary missing'}); degrading gracefully to Chromium. Install with:\n  ${webkitInstallHint(SKILL_DIR)}`);
+      status('mobile-webkit', WEBKIT_SKIPPED);
+    }
+  }
+
+  const viewports = planViewports({ mobileEngine: mobileOpts.mobileEngine, webkit: webkitInstalled, device: mobileOpts.device });
+  const needsChromium = viewports.some((v) => v.engine === 'chromium');
+  const needsWebkit = viewports.some((v) => v.engine === 'webkit');
   const target = classifyTarget(targetUrl);
   const mutationsAllowed = target.kind === 'LOCAL' || allowNonLocal;
   const safety = { target: target.kind, host: target.host, mutations: mutationsAllowed ? (target.kind === 'LOCAL' ? 'enabled (LOCAL)' : 'enabled (--allow-non-local)') : 'SKIPPED (NON-LOCAL, read-only probe)' };
+  report.safety = safety;
   if (!mutationsAllowed) {
     console.error(`[probe-matrix] WARN: ${redactUrl(targetUrl)} is NON-LOCAL (${target.reason}). Running read-only probes only; ` +
       'RTL/i18n mutation and mocked empty/500 states are SKIPPED. Re-run with --allow-non-local only if the user explicitly consented.');
   }
-  const report = { url: targetUrl, timestamp: new Date().toISOString(), clock: clockLabel(clock.iso), safety, toolStatus: {}, viewports: {}, states: {} };
+
+  let bridge = null;
+  let browser = null;
+  let webkitBrowser = null;
+  const enginesUsed = new Set();
   const layoutBoxes = {}; // → boxes.json (kept out of probe.json so agents can read probe.json cheaply)
   const inventory = {};   // → inventory.json (equivalence classes for smoke-spec.mjs)
-  const status = (key, value, reason) => { report.toolStatus[key] = reason ? `${value} (${reason})` : value; };
 
   try {
-    for (const vp of VIEWPORTS) {
-      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, isMobile: vp.isMobile, hasTouch: vp.isMobile, serviceWorkers: 'block' });
-      const page = await context.newPage();
-      await applyClock(context, clock.iso);
-      const consoleErrors = []; const pageErrors = [];
-      page.on('pageerror', (err) => pageErrors.push(err.message));
-      page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
-
-      await gotoSettled(page, targetUrl);
-      await page.evaluate(async () => {
-        window.scrollTo(0, document.body.scrollHeight);
-        await new Promise((r) => setTimeout(r, 150));
-        window.scrollTo(0, 0);
-      });
-
-      // 1) Screenshots first (viewport-sized, never fullPage) — before any forced state / mutation.
-      const shotPath = path.join(outDir, `${vp.name}.png`);
-      await page.screenshot({ path: shotPath, animations: 'disabled', caret: 'hide' });
-
-      // 2) Read-only checks.
-      const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze();
-      const invariants = await runLayoutInvariants(page, vp);
-      invariants.defects.push(...(await runPageChecks(page, { checks: REST_CHECKS })).defects);
-      if (vp.name === 'desktop' || vp.name === 'mobile') inventory[vp.name] = await collectInventory(page);
-      const docBg = parseRgb(await page.evaluate(() => {
-        const b = getComputedStyle(document.body).backgroundColor;
-        return /rgba\(0, 0, 0, 0\)|transparent/.test(b) ? getComputedStyle(document.documentElement).backgroundColor : b;
-      }));
-      const fallbackBg = docBg && docBg.a > 0 ? { ...docBg, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
-      const cdp = await context.newCDPSession(page);
-      const contrast = await runCdpContrastAudit(cdp, fallbackBg);
-
-      // 3) Interaction probes (focus moves, forced pseudo states) after screenshots.
-      const focusObscured = ['desktop', 'mobile', 'landscape'].includes(vp.name) ? await runFocusObscurationProbe(page) : [];
-      let pseudo = null;
-      if (vp.name === 'desktop') {
-        pseudo = await runPseudoStateProbe(page, cdp);
-        invariants.defects.push(...pseudo.defects);
-      }
-
-      // 4) Destructive stress check last: RTL + ~35% pseudo-i18n string expansion (mobile only).
-      if (vp.name === 'mobile' && !mutationsAllowed) status('rtlStress', 'SKIPPED', 'NON-LOCAL target');
-      if (vp.name === 'mobile' && mutationsAllowed) {
-        status('rtlStress', 'PASS');
-        const rtlOverflow = await page.evaluate(() => {
-          const overflows = () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
-          if (overflows()) return false; // already reported as LAY-OVERFLOW
-          document.documentElement.dir = 'rtl';
-          for (const el of document.querySelectorAll('button, a, label, th, h1, h2, h3, h4, [role="tab"], [role="button"]')) {
-            if (el.childElementCount === 0 && el.textContent?.trim()) {
-              const t = el.textContent.trim();
-              el.textContent = `${t} ${'ẍ'.repeat(Math.max(2, Math.ceil(t.length * 0.35)))}`;
-            }
-          }
-          return overflows();
+    if (mobileOpts.device) {
+      try {
+        bridge = await openDeviceBridge({
+          url: targetUrl,
+          android: mobileOpts.android,
+          cdp: mobileOpts.cdp,
+          serial: mobileOpts.serial,
+          chromium,
+          log: (m) => console.error(`[probe-matrix] ${m}`),
         });
-        if (rtlOverflow) status('rtlStress', 'FAIL', 'MC-06');
-        if (rtlOverflow) invariants.defects.push({ id: 'MC-06', severity: 'P2', selector: 'i18n', detail: 'Horizontal overflow under RTL + ~35% string expansion' });
+        status('android-cdp', 'CONNECTED', bridge.serial || redactUrl(bridge.cdpUrl));
+      } catch (err) {
+        console.error(`[probe-matrix] ERROR: ${formatBridgeError(err)}`);
+        process.exitCode = 1;
+        return;
       }
+    }
+    if (needsChromium || mutationsAllowed) browser = await chromium.launch();
+    if (needsWebkit) webkitBrowser = await pw.webkit.launch();
 
-      report.viewports[vp.name] = {
-        screenshot: shotPath,
-        consoleErrors: consoleErrors.slice(0, 5),
-        pageErrors: pageErrors.slice(0, 5),
-        axeIncomplete: axe.incomplete.length,
-        axeViolations: axe.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length })),
-        contrast,
-        focusObscured,
-        ...(pseudo ? { pseudoStateChecked: pseudo.checked } : {}),
-        ...invariants,
-      };
-      layoutBoxes[vp.name] = { boxes: invariants.boxes, masks: invariants.masks };
-      delete report.viewports[vp.name].boxes;
-      delete report.viewports[vp.name].masks;
-      await context.close();
+    for (const vp of viewports) {
+      const isAndroid = vp.engine === 'android-cdp';
+      const isWebkit = vp.engine === 'webkit';
+      enginesUsed.add(vp.engine);
+      let context = null;
+      let page = null;
+      try {
+        if (isAndroid) {
+          page = await bridge.newPage();
+          await applyClock(page, clock.iso);
+        } else {
+          const engBrowser = isWebkit ? webkitBrowser : browser;
+          context = await engBrowser.newContext({ ...contextOptions(vp), serviceWorkers: 'block' });
+          page = await context.newPage();
+          await applyClock(context, clock.iso);
+        }
+        const consoleErrors = []; const pageErrors = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+
+        await gotoSettled(page, targetUrl);
+        await page.evaluate(async () => {
+          window.scrollTo(0, document.body.scrollHeight);
+          await new Promise((r) => setTimeout(r, 150));
+          window.scrollTo(0, 0);
+        });
+
+        const { context: vpContext } = await readContext(page, vp);
+        const secureContext = isAndroid ? await collectSecureContext(page) : null;
+        if (secureContext) report.secureContext = secureContext;
+        const shotOpts = { path: path.join(outDir, `${vp.name}.png`), animations: 'disabled', caret: 'hide' };
+        if (vpContext.deviceScaleFactor > 1) shotOpts.scale = 'css';
+
+        // 1) Screenshots first (viewport-sized, never fullPage) — before any forced state / mutation.
+        await page.screenshot(shotOpts);
+
+        // 2) Read-only checks.
+        const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze();
+        const invariants = await runLayoutInvariants(page, vp);
+        if (vp.isMobile && MOBILE_CHECK_SET.size) {
+          invariants.defects = invariants.defects.filter((d) => !MOBILE_CHECK_SET.has(d.id));
+        }
+        const checksToRun = [...REST_CHECKS, ...(vp.isMobile ? MOBILE_CHECKS : [])];
+        invariants.defects.push(...(await runPageChecks(page, {
+          checks: checksToRun,
+          isMobile: vp.isMobile,
+          hasTouch: vp.hasTouch,
+          engine: vp.engine,
+        })).defects);
+        if (vp.name === 'desktop' || vp.name === 'mobile') inventory[vp.name] = await collectInventory(page);
+        const docBg = parseRgb(await page.evaluate(() => {
+          const b = getComputedStyle(document.body).backgroundColor;
+          return /rgba\(0, 0, 0, 0\)|transparent/.test(b) ? getComputedStyle(document.documentElement).backgroundColor : b;
+        }));
+        const fallbackBg = docBg && docBg.a > 0 ? { ...docBg, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+
+        let cdp = null;
+        let contrast;
+        if (isWebkit) {
+          contrast = noCdpContrast('webkit');
+        } else {
+          const cdpCtx = isAndroid ? bridge.context : context;
+          cdp = await cdpCtx.newCDPSession(page).catch(() => null);
+          contrast = cdp ? await runCdpContrastAudit(cdp, fallbackBg, 60, vpContext.deviceScaleFactor) : noCdpContrast(vp.engine);
+        }
+
+        // 3) Interaction probes (focus moves, forced pseudo states) after screenshots.
+        const focusObscured = ['desktop', 'mobile', 'landscape', 'mobile-webkit'].includes(vp.name) ? await runFocusObscurationProbe(page) : [];
+        let pseudo = null;
+        if (vp.name === 'desktop' && cdp) {
+          pseudo = await runPseudoStateProbe(page, cdp);
+          invariants.defects.push(...pseudo.defects);
+        }
+
+        // 4) Tier 2 dynamic browser-chrome shrink + soft-keyboard crush passes (mobile only, no extra navigation).
+        let tier2 = null;
+        if (vp.tier2) {
+          const passCdp = isAndroid ? cdp : null;
+          const dyn = await dynamicChromePass(page, vpContext, runPageChecks, { cdp: passCdp, engine: vp.engine });
+          invariants.defects.push(...dyn.defects);
+          const kbd = await softKeyboardPass(page, vpContext, runPageChecks, { cdp: passCdp, engine: vp.engine });
+          invariants.defects.push(...kbd.defects);
+          tier2 = {
+            dynamicChrome: { height: dyn.height, ms: dyn.ms, defects: dyn.defects.length, ...(dyn.error ? { error: dyn.error } : {}) },
+            softKeyboard: kbd.ran
+              ? { ran: true, height: kbd.height, inputs: kbd.inputs, ms: kbd.ms, defects: kbd.defects.length, ...(kbd.error ? { error: kbd.error } : {}) }
+              : { ran: false, ms: kbd.ms, defects: 0 },
+          };
+        }
+
+        // 5) Destructive stress check last: RTL + ~35% pseudo-i18n string expansion (mobile only).
+        if (vp.name === 'mobile' && !mutationsAllowed) status('rtlStress', 'SKIPPED', 'NON-LOCAL target');
+        if (vp.name === 'mobile' && mutationsAllowed) {
+          status('rtlStress', 'PASS');
+          const rtlOverflow = await page.evaluate(() => {
+            const overflows = () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
+            if (overflows()) return false; // already reported as LAY-OVERFLOW
+            document.documentElement.dir = 'rtl';
+            for (const el of document.querySelectorAll('button, a, label, th, h1, h2, h3, h4, [role="tab"], [role="button"]')) {
+              if (el.childElementCount === 0 && el.textContent?.trim()) {
+                const t = el.textContent.trim();
+                el.textContent = `${t} ${'ẍ'.repeat(Math.max(2, Math.ceil(t.length * 0.35)))}`;
+              }
+            }
+            return overflows();
+          });
+          if (rtlOverflow) status('rtlStress', 'FAIL', 'MC-06');
+          if (rtlOverflow) invariants.defects.push({ id: 'MC-06', severity: 'P2', selector: 'i18n', detail: 'Horizontal overflow under RTL + ~35% string expansion' });
+        }
+
+        if (cdp) await cdp.detach().catch(() => {});
+        report.viewports[vp.name] = {
+          screenshot: shotOpts.path,
+          context: vpContext,
+          ...(secureContext ? { secureContext } : {}),
+          consoleErrors: consoleErrors.slice(0, 5),
+          pageErrors: pageErrors.slice(0, 5),
+          axeIncomplete: axe.incomplete.length,
+          axeViolations: axe.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length })),
+          contrast,
+          focusObscured,
+          ...(pseudo ? { pseudoStateChecked: pseudo.checked } : {}),
+          ...(tier2 ? { tier2 } : {}),
+          ...invariants,
+        };
+        layoutBoxes[vp.name] = {
+          cssWidth: vpContext.width,
+          cssHeight: vpContext.height,
+          deviceScaleFactor: vpContext.deviceScaleFactor,
+          boxes: invariants.boxes,
+          masks: invariants.masks,
+        };
+        delete report.viewports[vp.name].boxes;
+        delete report.viewports[vp.name].masks;
+        if (isWebkit && vp.name === 'mobile-webkit') status('mobile-webkit', 'PASS', 'WebKit iPhone Safari');
+      } finally {
+        if (isAndroid && page) await bridge.closePage(page);
+        else if (context) await context.close();
+      }
     }
 
     // Synthetic non-happy-path states (desktop). Only judged when the API mock was actually hit.
@@ -961,10 +1202,69 @@ async function main() {
       report.states[mode] = { screenshot: shotPath, routeHits, ...(mode === 'empty' ? { stubKinds } : {}), uncaughtErrors: pageErrors.length, liveRegionCount, defects };
       await context.close();
     }
+
+    // Fault-injection scenarios (--faults <path|offline>).
+    if (faultFlag.faults) {
+      report.faults = {};
+      if (!mutationsAllowed) {
+        console.error('[probe-matrix] WARN: --faults SKIPPED on NON-LOCAL target without --allow-non-local.');
+        status('faults', 'SKIPPED', 'NON-LOCAL target: --faults needs --allow-non-local');
+      } else {
+        const scenarios = await loadFaultManifest(faultFlag.faults);
+        for (const sc of scenarios) {
+          const vpName = sc.viewport && ['desktop', 'tablet', 'mobile', 'reflow320', 'landscape'].includes(sc.viewport) ? sc.viewport : 'desktop';
+          const vpProfile = viewports.find((v) => v.name === vpName && v.engine === 'chromium') || { width: vpName === 'mobile' ? 390 : 1440, height: vpName === 'mobile' ? 844 : 900, isMobile: vpName === 'mobile', hasTouch: vpName === 'mobile', engine: 'chromium' };
+          const safeId = sc.id.replace(/[^A-Za-z0-9_-]/g, '_');
+          const context = await browser.newContext({ ...contextOptions(vpProfile), serviceWorkers: 'block' });
+          await applyClock(context, clock.iso);
+          const page = await context.newPage();
+          const pageErrors = [], consoleErrors = [];
+          page.on('pageerror', (e) => pageErrors.push(e.message));
+          page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+          let routeHandle = null, netHandle = null;
+          try {
+            routeHandle = await applyFaultRoutes(page, sc.routes);
+            if (sc.network === 'slow-3g') netHandle = await applyFaultNetwork(page, context, sc.network);
+            const urlToVisit = sc.url ? new URL(sc.url, targetUrl).href : targetUrl;
+            await gotoSettled(page, urlToVisit).catch((e) => pageErrors.push(`goto: ${e.message}`));
+            if (sc.network === 'offline') netHandle = await applyFaultNetwork(page, context, sc.network);
+            if (sc.settleMs > 0) await page.waitForTimeout(sc.settleMs);
+            const shotPath = path.join(outDir, `fault-${safeId}.png`);
+            await page.screenshot({ path: shotPath, animations: 'disabled', caret: 'hide', ...(vpProfile.deviceScaleFactor > 1 ? { scale: 'css' } : {}) });
+            const checksToRun = [...FAULT_CHECKS, ...REST_CHECKS, ...(vpProfile.isMobile ? MOBILE_CHECKS : [])];
+            const res = await runPageChecks(page, {
+              checks: checksToRun,
+              isMobile: !!vpProfile.isMobile,
+              hasTouch: !!vpProfile.hasTouch,
+              engine: vpProfile.engine || 'chromium',
+            });
+            const defects = (res?.defects || []).map((d) => ({ ...d, domain: d.domain || (FAULT_CHECKS.includes(d.id) ? 'STATES' : undefined) }));
+            report.faults[sc.id] = {
+              label: sc.label,
+              network: sc.network,
+              viewport: vpName,
+              routeHits: routeHandle.totalHits,
+              screenshot: shotPath,
+              pageErrors: pageErrors.slice(0, 5),
+              consoleErrors: consoleErrors.slice(0, 5),
+              defects,
+            };
+            status(`fault-${sc.id}`, defects.length ? 'FAIL' : 'PASS', defects.length ? [...new Set(defects.map((d) => d.id))].join(', ') : undefined);
+          } finally {
+            if (netHandle) await netHandle.cleanup();
+            if (routeHandle) await routeHandle.cleanup();
+            await context.close().catch(() => {});
+          }
+        }
+      }
+    }
   } finally {
-    await browser.close();
+    if (bridge) await bridge.close();
+    if (webkitBrowser) await webkitBrowser.close().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
   }
 
+  report.engines = [...enginesUsed];
   const vps = Object.values(report.viewports);
   const axeFails = vps.reduce((n, v) => n + v.axeViolations.length, 0);
   status('axe', axeFails ? 'FAIL' : 'PASS', axeFails ? `${axeFails} violation(s)` : undefined);
@@ -978,12 +1278,13 @@ async function main() {
   await fs.writeFile(path.join(outDir, 'boxes.json'), JSON.stringify(redactDeep(layoutBoxes)));
   await fs.writeFile(path.join(outDir, 'inventory.json'), JSON.stringify(redactDeep({ url: targetUrl, viewports: inventory }), null, 2));
   const compact = Object.fromEntries(Object.entries(report.viewports).map(([k, v]) => [k, {
-    defects: v.defects.map((d) => d.id), axe: v.axeViolations.length, wcagFail: v.contrast.wcagFail, apcaFail: v.contrast.apcaFail,
+    engine: v.context?.engine, defects: v.defects.map((d) => d.id), axe: v.axeViolations.length, wcagFail: v.contrast.wcagFail, apcaFail: v.contrast.apcaFail,
     focusObscured: v.focusObscured.length, pageErrors: v.pageErrors.length,
   }]));
   const states = Object.fromEntries(Object.entries(report.states).map(([k, s]) => [k, { routeHits: s.routeHits, defects: s.defects.map((d) => d.id) }]));
-  const inv = Object.fromEntries(Object.entries(inventory).map(([k, v]) => [k, { controls: v.controls, classes: v.classes.length, excluded: v.classes.filter((c) => c.excluded).length, ambiguous: v.ambiguousControls }]));
-  console.log(JSON.stringify(redactDeep({ probeFile: fullPath, screenshotsDir: outDir, clock: report.clock, safety, toolStatus: report.toolStatus, inventory: inv, viewports: compact, states }), null, 2));
+  const inv = Object.fromEntries(Object.entries(inventory).map(([k, v]) => [k, { controls: v.controls, classes: v.classes.length, excluded: v.classes.filter((c) => c.excluded).length, ambiguous: v.ambiguousControls, volatile: v.volatileControls || 0 }]));
+  const faultsSummary = report.faults ? Object.fromEntries(Object.entries(report.faults).map(([k, f]) => [k, { network: f.network, routeHits: f.routeHits, defects: f.defects.map((d) => d.id) }])) : undefined;
+  console.log(JSON.stringify(redactDeep({ probeFile: fullPath, screenshotsDir: outDir, clock: report.clock, mobileEngine: report.mobileEngine, engines: report.engines, ...(report.secureContext ? { secureContext: report.secureContext } : {}), safety, toolStatus: report.toolStatus, inventory: inv, viewports: compact, states, ...(faultsSummary ? { faults: faultsSummary } : {}) }), null, 2));
 }
 
 if (IS_MAIN) main().catch((err) => { console.error(err); process.exit(1); });

@@ -2,7 +2,7 @@
 
 An agent skill that measures live web UIs with Playwright, axe-core, and CDP probes before an LLM touches copy, hierarchy, or code.
 
-[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.3.0-blue)](CHANGELOG.md)
 [![Tests](https://img.shields.io/badge/tests-146%20passing-brightgreen)](#project-layout--development)
 [![Node](https://img.shields.io/badge/node-%3E%3D18.17-informational)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
@@ -56,7 +56,31 @@ In Claude Code, optional hooks enforce the pre-diagnosis edit block and closure 
 | **5-viewport matrix** (`desktop` 1440×900, `tablet` 768×1024, `mobile` 390×844, `reflow320` 320×800, `landscape` 667×375) | Horizontal overflow (`LAY-OVERFLOW`), fixed/sticky chrome collisions (`LAY-COLLIDE`), 1–6px flex/grid sibling drift (`LAY-ALIGN`), and mobile content-to-chrome ratios below 60% (`SNR-01`). |
 | **Accessibility & focus** | `axe-core` WCAG A/AA rules (`AXE-*`), forced `:focus-visible` checks with transitions frozen (`STATE-FOCUS`), and a 7×7 hit-test grid per Tab stop separating fully hidden focus (`FOCUS-OBSCURED` P0, WCAG 2.4.11 AA) from partial occlusion (P2, WCAG 2.4.12 AAA). |
 | **Pixel-verified contrast** | `CONTRAST-DUAL` checks WCAG 2.2 AA (P0) and APCA (P2), re-measuring failing samples against rendered pixels so text over sibling backdrops (segmented-control thumbs, positioned pills) does not false-positive. |
-| **Text, chrome & mobile CSS** | Clipped text without an ellipsis (`TYP-CLIP`), raw >100-word or ALL-CAPS text walls inside alerts/drawers (`TYP-WALL-OF-TEXT`), floating bars ≥320px wide with <55% content and ≥35% empty edge (`LAY-DEADSPACE`), scrollable panels where one child buries later siblings below the fold with no scroll cue (`IA-BURIED-SIBLINGS`), map marker contrast/overflow/teardrop bottom-anchoring (`MAP-MARKER-QUALITY`), `color-scheme` mismatches (`VH-07`), and mobile guardrails (`MOB-INPUT`, `MOB-SAFEAREA`, `MOB-OVERSCROLL`, `MOB-HOVERONLY`, `ERG-TARGET`, `ERG-SPACING`). |
+| **Text, chrome & mobile checks** | Clipped text without an ellipsis (`TYP-CLIP`), raw >100-word or ALL-CAPS text walls inside alerts/drawers (`TYP-WALL-OF-TEXT`), floating bars ≥320px wide with <55% content and ≥35% empty edge (`LAY-DEADSPACE`), scrollable panels where one child buries later siblings below the fold with no scroll cue (`IA-BURIED-SIBLINGS`), map marker contrast/overflow/teardrop bottom-anchoring (`MAP-MARKER-QUALITY`), `color-scheme` mismatches (`VH-07`), and mobile-only checks (`MOB-INPUT`, `MOB-VIEWPORT-HEIGHT`, `MOB-KEYBOARD-OCCLUDE`, `MOB-HOVERONLY`, `MOB-TOUCH-ACTION`, `MOB-VIEWPORT-ZOOM`, `MOB-SAFEAREA`, `MOB-OVERSCROLL`, `ERG-TARGET`, `ERG-SPACING`). |
+
+### 3-Tier Mobile Auditing & Dual-Engine Playbook
+- **Tier 1 — Real Mobile Contexts & Opt-In WebKit (default):** Mobile viewports (`mobile` 390×844 DPR 3, `reflow320` 320×800 DPR 2, `landscape` 667×375 DPR 3) run with `isMobile: true`, `hasTouch: true`, mobile UA, realistic DPR, `(hover: none)`/`(pointer: coarse)` emulation, CSS-pixel screenshots (`scale: 'css'`), fractional-DPR coordinate normalization (`computeBoundScale` / `visual-triage` `coordScale`), and touch-native story interactions (`tap`, `longPress`, `swipe`, plus desktop negative check `mouseHold` with `expectAbsent`/`assertClosed`). Opt into WebKit with `--mobile-engine webkit|both` (`npx playwright install webkit`; degrades gracefully to Chromium if missing).
+- **Tier 2 — Automated Mobile-Only Failure Checks (`MOBILE` domain):**
+  - `MOB-INPUT` (**P1**): text inputs/textareas/selects `< 16px` triggering iOS auto-zoom.
+  - `MOB-VIEWPORT-HEIGHT` (**P2** resting / **P1** dynamic): `100vh` app shells without `dvh`/`svh`/safe-area protection, and bottom-pinned fixed/sticky bars clipped under dynamic browser-chrome shrink (`max(360, height - 110)`).
+  - `MOB-KEYBOARD-OCCLUDE` (**P1**) & `MOB-KEYBOARD-COLLAPSE` (**P1**): focused text inputs, fixed-form submit/close controls occluded, or open overlays collapsing >30% in width under simulated soft-keyboard crush (`max(300, round(height * 0.48))`, also runnable on `capture` checkpoints with `keyboard: true` / `dynamicChrome: true`).
+  - `MOB-KEYBOARD-MEDIA` (**P2**): unguarded `@media (max-height: ...)` / `orientation: landscape` rules lacking `min-width >= 500px` that change structural overlay geometry.
+  - `MOB-VIEWPORT-ZOOM` (**P1**): `<meta name="viewport">` blocking pinch-zoom (`user-scalable=no`/`0` or `maximum-scale < 2`).
+  - `MOB-HOVERONLY` (**P2**): `:hover`-only UI reveals or `title`-only SVG/icon tooltips unreachable under `(hover: none)`.
+  - `MOB-TOUCH-ACTION` (**P2**): horizontal scrollers, drawers/sheets, or interactive maps/canvases missing `touch-action` or `overscroll-behavior` guards, with WebKit declared-CSS `overscroll-behavior` fallback (alongside `ERG-TARGET` **P1**, `ERG-SPACING` **P2** exempting map markers vs. fixed chrome/other markers, `MOB-SAFEAREA` **P2**, `MOB-OVERSCROLL` **P2**).
+- **Tier 3 — Optional Real Android Chrome / AVD Bridge:** Pass `--android` (plus `--serial <device-id>` when multiple devices are attached) or `--cdp <url>` to `preflight.mjs`, `probe-matrix.mjs`, and `smoke-spec.mjs`. For loopback URLs, `android-bridge.mjs` automatically sets up `adb reverse tcp:<port> tcp:<port>` (preserving `http://localhost:<port>` secure context for PWA/Geolocation/Clipboard) and `adb forward tcp:<localPort> localabstract:chrome_devtools_remote`, records `secureContext` telemetry (`origin`, `isSecureContext`, Geolocation/Clipboard, `manifestHref`/`manifestOk`) in `probe.json`, and removes all created rules on exit without killing external Chrome:
+  ```bash
+  # Android Emulator (AVD) or USB phone (with USB debugging + Chrome open)
+  adb devices
+  node <skill>/scripts/preflight.mjs http://localhost:5173 --android
+  node <skill>/scripts/probe-matrix.mjs http://localhost:5173 --android --serial emulator-5554
+  # Or mirror a USB phone with scrcpy alongside --android
+  scrcpy &
+  node <skill>/scripts/smoke-spec.mjs --run --android
+  ```
+- **Dual-engine mobile playbook:** For mobile-critical apps, run **both** `--android` and `--mobile-engine webkit`—they catch non-overlapping bug classes (real Android fractional DPR, URL-bar chrome, touch events, and PWA secure context vs. WebKit/iOS input auto-zoom, CSS/overscroll quirks, and focus/blur behavior).
+- **Fault Injection (`--faults <path|offline>`, `STATES` domain):** Run degraded-network and HTTP fault scenarios (template in `assets/state-matrix.template.json` covering `api-500`, `api-429`, `api-empty`, `api-stale`, `offline`, `slow-3g`, or built-in `--faults offline`) via `probe-matrix.mjs` and `smoke-spec.mjs --run` to catch `ERR-RAW-LEAK` (**P1**), `ERR-STUCK-LOADING` (**P1**), `ERR-NO-RECOVERY` (**P2**), and `ERR-FORM-WIPE` (**P1**).
+- **Windows iOS Safari boundary:** Playwright WebKit on Windows catches WebKit CSS, layout, and rendering bugs, but physical or cloud iOS Safari spot-checks are still required for real iOS hardware quirks (native soft-keyboard scroll inertia, rubber-band momentum, notch/Dynamic Island safe-area chrome, and real Safari PWA/WebKit media quirks).
 
 ### Interactive Flows & Jank
 - **Story-flow read-backs (`FLOW-READBACK`, P1):** `probe-matrix.mjs` inventories interactive controls using Playwright-exact accessible names and scoped `within` locators. `smoke-spec.mjs --run` runs 3–6 flows and verifies every step actually worked—catching silent no-ops, Escape dropping focus to `<body>`, or an unmounted trigger that would otherwise hang a test for 30s.
@@ -88,7 +112,7 @@ npm run install:global            # preview first with: npm run install:global -
 
 `install:global` mirrors `skills/ui-ux-auditor/` into `~/.claude/skills/` and `~/.gemini/config/skills/`, installs both Claude Code subagents into `~/.claude/agents/`, and runs `npm ci` only when `node_modules` is missing or `package-lock.json` changed. It installs real copies—never directory junctions—because neither harness discovers linked skills on Windows. Re-run it after pulling a new release.
 
-If Chromium is not yet installed, run `npx playwright install chromium` inside the installed skill folder. Add `.audit/` to your target project's `.gitignore`.
+If Chromium is not yet installed, run `npx playwright install chromium` inside the installed skill folder (and optionally `npx playwright install webkit` for `--mobile-engine webkit|both`). Add `.audit/` to your target project's `.gitignore`.
 
 ### Harness-specific setup
 

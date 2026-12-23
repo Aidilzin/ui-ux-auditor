@@ -10,6 +10,7 @@ Read this before writing `.audit/stories.json` (Phase 1 step 4). Scripts do the 
 - **Exclusions:** classes marked `"excluded"` are destructive or account-altering controls, judged by action verb or `href` (delete, log out, pay, publish…), never by a `danger` style. **Never target them.**
 - **Cost:** 40 identical station rows cost one class, not 40 steps. Test one representative per *distinct state*, for example one normal, one warning and one danger.
 - **Names and duplicate labels:** `name` is the accessible name exactly as Playwright's `getByRole` computes it (`"2 Danger"`, never `"2Danger"`; screen-reader-only text included). When several controls share a name, the entry has `"ambiguous": N` and its `locator` already adds `exact` and/or `within` (the nearest unique named landmark, dialog or toolbar). **Copy `locator` as your target.** An unresolved one (`"unresolved": true`) needs `testId` or `css`.
+- **Volatile numeric badge counts:** names containing live counts (e.g. `"Alerts (10)"`, `"Alerts 10"`, `"3 unread"`, `"Inbox [4]"`, `"Messages • 12"`) are annotated with `volatileName: { baseName, suggestion }` in `inventory.json`. Avoid `exact: true` on these labels—scope with `within` and match the base label instead (`smoke-spec.mjs` warns at validation when `exact: true` targets a volatile name).
 
 ## 2. Write 3–6 stories that cover every non-excluded class
 - **Stories 1–2, core happy paths:** entry → pick a representative item → inspect its detail/drawer → return.
@@ -20,7 +21,7 @@ Read this before writing `.audit/stories.json` (Phase 1 step 4). Scripts do the 
 - **Reversible panel toggles (`IA-TOGGLE-CLOSE`):** every `open` step targeting a dock panel, popover, or sheet trigger MUST set `"toggleClose": true` (so `smoke-spec.mjs` verifies that re-clicking the active trigger closes the panel even if the button forgot `aria-expanded` / `aria-pressed`). You can also use `{ "dismiss": "trigger" }` to close via re-clicking the trigger.
 - **Language switches:** tag the click with `"locale": true`. The runner already compares toolbars when `<html lang>` changes, but SPAs often forget to update it.
 
-Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom sheets.
+Use `"viewport": "mobile"` for touch-only paths, such as drawers, bottom sheets, carousels, and long-press menus. On mobile/touch contexts (`isMobile: true` / `hasTouch: true`), `click`, `toggle`, `open`, and `dismiss` automatically dispatch `tap` (falling back to `click` if a context does not support tap). You can also write explicit `tap`, `longPress`, and `swipe` steps:
 
 ```json
 { "stories": [
@@ -43,6 +44,16 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
     { "click": { "role": "button", "name": "2 Danger", "within": { "role": "navigation", "name": "Rivers" } } },
     { "click": { "role": "button", "name": "Español" }, "locale": true },
     { "capture": "spanish" }
+  ] },
+  { "id": "S4", "title": "Touch gestures on mobile", "viewport": "mobile", "steps": [
+    { "tap": { "role": "button", "name": "Photos" } },
+    { "swipe": { "direction": "left", "target": { "role": "region", "name": "Gallery" }, "distance": 220, "steps": 10 } },
+    { "longPress": { "role": "button", "name": "Station pin" }, "durationMs": 650 },
+    { "capture": "context-menu-open", "keyboard": true },
+    { "swipe": "down" }
+  ] },
+  { "id": "S5", "title": "Desktop negative check for touch-only hold", "viewport": "desktop", "steps": [
+    { "mouseHold": { "role": "button", "name": "Station pin" }, "durationMs": 650, "expectAbsent": { "role": "menu", "name": "Pin actions" } }
   ] }
 ] }
 ```
@@ -54,8 +65,12 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
 | Step | Does | Automatic read-back |
 | :--- | :--- | :--- |
 | `{ "goto": "/path" }` | Navigate (relative to the session URL). A story whose first step is not `goto` starts at `/` | — |
-| `{ "click": T }` | Click | — (follow it with `expect`) |
-| `{ "fill": T, "value": "x" }` | Fill an input | Value reads back as `x` |
+| `{ "click": T }` | Click (uses `L.tap(T)` automatically on touch/mobile contexts) | — (follow it with `expect`) |
+| `{ "tap": T }` | Touch tap (`L.tap(T)` on mobile/touch contexts; `L.click(T)` on desktop) | — (follow it with `expect` or `capture`) |
+| `{ "longPress": T, "durationMs"?: 600 }` | Touch/pointer press-and-hold on `T` for `durationMs` ms (default `600`) | — (follow it with `expect` or `capture`) |
+| `{ "mouseHold": T, "durationMs"?: 600, "expectAbsent"?: T, "assertClosed"?: T }` | Desktop cross-context negative check: dispatches mouse hold via `page.mouse` (never CDP touch) to confirm touch-only gestures do not misfire on desktop (pair with mobile pointer-event gesture fixes) | Asserts `expectAbsent` / `assertClosed` target is hidden or absent |
+| `{ "swipe": "left" \| "right" \| "up" \| "down" }` or `{ "swipe": { "direction": …, "target"?: T, "distance"?: px, "steps"?: n } }` | Touch/pointer drag across `target` box (or viewport center if omitted) | — (follow it with `expect` or `capture`) |
+| `{ "fill": T, "value": "x", "keyboard"?: true\|false }` | Fill an input. On mobile, filling an input inside an open dialog/drawer/sheet/popover automatically runs a lightweight `softKeyboardPass` unless `"keyboard": false` | Value reads back as `x` |
 | `{ "toggle": T, "attr": "aria-pressed" }` | Click a toggle (`attr`: `aria-pressed` \| `aria-checked` \| `aria-expanded` \| `aria-selected`) | Attribute flips `true`↔`false`. If it stays the same, that's a silent no-op |
 | `{ "open": T, "dialog": D?, "toggleClose"?: true }` | Click a trigger (`D` defaults to `{ "role": "dialog" }`) | Dialog visible **and** focus inside it. When `toggleClose: true` (or the trigger has `aria-expanded="true"` / `aria-pressed="true"`), re-clicks the trigger to verify reversible close (`IA-TOGGLE-CLOSE`) |
 | `{ "dismiss": "Escape" \| "trigger" \| T, "dialog": D? }` | Press a key, re-click the `open` trigger, or click a close control | Dialog hidden **and** focus returned to the `open` trigger. If `"trigger"` fails to close, emits `IA-TOGGLE-CLOSE` |
@@ -64,7 +79,7 @@ Use `"viewport": "mobile"` for touch-only paths, such as drawers and bottom shee
 | `{ "expectUrl": "?q=river" }` | URL contains a substring | — |
 | `{ "back": true }` | Browser Back | — |
 | `{ "ariaSnapshot": T, "snapshot": "- heading \"Stations\" [level=1]" }` | Structural snapshot | Asserted in the emitted spec only; skipped by `--run` |
-| `{ "capture": "name", "panel": T? }` | Checkpoint: `checkpoints/<story>-<name>.png` (+ `-panel.png` of `T`). Names: letters, digits, `-`, `_`; unique per story | Runs `TYP-CLIP`, `LAY-COLLIDE`, `IA-BURIED-SIBLINGS`, `CX-EMOJI-OVERUSE`, `TYP-WALL-OF-TEXT` on the open state |
+| `{ "capture": "name", "panel"?: T, "keyboard"?: true, "dynamicChrome"?: true }` | Checkpoint: `checkpoints/<story>-<name>.png` (+ `-panel.png` of `T`). Optional `keyboard: true` runs `softKeyboardPass` (incl. `MOB-KEYBOARD-COLLAPSE`); `dynamicChrome: true` runs `dynamicChromePass`. Names: letters, digits, `-`, `_`; unique per story | Runs `TYP-CLIP`, `LAY-COLLIDE`, `IA-BURIED-SIBLINGS`, `CX-EMOJI-OVERUSE`, `TYP-WALL-OF-TEXT` (+ optional Tier 2 passes) on the open state |
 
 Any step may add `"locale": true` (it switches language), so the toolbar wrap check runs even when `<html lang>` does not change.
 
@@ -93,5 +108,6 @@ Use names exactly as `inventory.json` lists them, so coverage can match them.
   - `LAY-LOCALE-WRAP`: after a language switch, a one-row toolbar wraps or strands a divider.
   - `IA-TOGGLE-CLOSE`: clicking an active/expanded panel or tab trigger while its panel is open fails to close/dismiss it.
   - `PERF-INTERACTION`: the worst UI-triggered Long Animation Frame per story (> 300ms P1, 150–300ms P2), with the culprit script.
+- **Fault injection (`--faults <path|offline>`):** runs fault scenarios from a manifest (such as `assets/state-matrix.template.json`) or the built-in `offline` preset. For `formSubmit` scenarios, checks **`ERR-FORM-WIPE`** (P1, filled inputs cleared to `""` on failed submit) alongside **`ERR-RAW-LEAK`**, **`ERR-STUCK-LOADING`**, and **`ERR-NO-RECOVERY`**, writing `faults` into `stories-run.json`. Skipped on `NON-LOCAL` targets without `--allow-non-local`.
 - **Clock:** real time by default. `--clock <iso>` freezes `Date` in `--run` and the emitted spec. Use the same value as `probe-matrix.mjs`; a mismatch is warned.
 - **Spec:** `--emit` (Phase 5) writes the spec where only Playwright collects it (SKILL.md Phase 5 step 3). If the repo lacks `@playwright/test`, it prints the install command instead of installing anything.

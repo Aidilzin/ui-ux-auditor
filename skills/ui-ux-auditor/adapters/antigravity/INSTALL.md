@@ -14,8 +14,15 @@ On Windows, `~` is `%USERPROFILE%` (e.g. `C:\Users\<you>\.gemini\config\skills\u
 ```bash
 cd <skills-dir>/ui-ux-auditor
 npm install && npx playwright install chromium
+# Optional Tier 1 WebKit mobile engine:
+npx playwright install webkit
 ```
 Add `.audit/` to the target project's `.gitignore`.
+
+### Optional mobile engines & real Android bridge
+- **Tier 1 (WebKit mobile pass):** pass `--mobile-engine webkit` or `--mobile-engine both` to `preflight.mjs`, `probe-matrix.mjs`, and `smoke-spec.mjs`. If WebKit is not installed, runs warn and degrade gracefully to Chromium.
+- **Tier 3 (Android AVD / USB Chrome / `scrcpy`):** install Android SDK platform-tools (`adb`), start an emulator or connect a phone with USB debugging + Chrome open, then pass `--android` (plus `--serial <device-id>` when multiple devices are attached) or `--cdp <url>`. Loopback targets get automatic `adb reverse tcp:<port> tcp:<port>` (preserving `localhost` secure context) and `adb forward tcp:<localPort> localabstract:chrome_devtools_remote`.
+- **Windows iOS Safari note:** Playwright WebKit on Windows catches WebKit CSS/layout/rendering bugs, but physical/cloud iOS Safari spot-checks are still required for native soft-keyboard scroll inertia, rubber-band momentum, notch/Dynamic Island safe-area chrome, and Safari PWA/WebKit media quirks.
 
 ## 3. Load it
 - **Antigravity CLI:** if the CLI was already running, run `/skills reload` (or start a new conversation), then check `/skills` lists `ui-ux-auditor`.

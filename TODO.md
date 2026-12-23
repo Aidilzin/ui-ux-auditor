@@ -5,7 +5,7 @@
 - [x] **Batch 2:** a runner-aware smoke-spec generator (#5–7) and BlazeDiff region diffing with ROI crops. See CHANGELOG.
 - [x] Tagged v1 as `v1.0.0`, replaced its architecture with this one and renamed it to `ui-ux-auditor` 2.0.0.
 - [ ] Push `main` plus tags `v1.0.0` and `v2.0.0` to GitHub. Then decide whether `main` becomes the default branch or gets merged into `master`.
-- [ ] Later: a WebKit engine pass (from v1).
+- [x] A WebKit engine pass (from v1). Done in 2.3.0 (`--mobile-engine webkit|both`).
 
 ## 0.2.0: priorities from the flood-monitor field test (2026-12-10), both shipped in 0.2.0
 

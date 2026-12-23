@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mobile modal collapse & Phase 2 fixture</title>
+<style>
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #ffffff; color: #0f172a; }
+  header#top { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #1e293b; color: #f8fafc; display: flex; align-items: center; gap: 2px; padding: 0 12px; z-index: 10; }
+  header#top button { min-width: 44px; min-height: 44px; font-size: 14px; background: #334155; color: #f8fafc; border: 0; }
+  /* Map marker positioned adjacent to top chrome (<8px gap, must be exempt from ERG-SPACING). */
+  .maplibregl-marker { position: fixed; top: 58px; left: 16px; width: 44px; height: 44px; background: #0369a1; color: #ffffff; display: flex; align-items: center; justify-content: center; border-radius: 9999px; z-index: 5; }
+  main { padding: 120px 16px 32px; }
+  button, input { font-size: 16px; min-height: 44px; }
+  #sheet { position: fixed; left: 20px; top: 120px; width: 350px; height: 220px; padding: 16px; box-sizing: border-box; background: #f8fafc; border: 1px solid #94a3b8; z-index: 30; overflow-y: auto; overscroll-behavior: contain; }
+  #sheet[hidden] { display: none; }
+  #sheet input { width: 100%; box-sizing: border-box; margin: 8px 0; }
+  #hold-target { display: inline-flex; align-items: center; justify-content: center; width: 160px; height: 48px; margin-top: 16px; background: #e2e8f0; user-select: none; }
+  #touch-menu { position: fixed; top: 200px; left: 20px; padding: 12px; background: #0f172a; color: #f8fafc; z-index: 40; }
+  /* Unguarded max-height media rule: MOB-KEYBOARD-MEDIA (P2) AND causes >30% width collapse (MOB-KEYBOARD-COLLAPSE P1). */
+  @media (max-height: 480px) {
+    #sheet { width: 120px; }
+  }
+  /* Properly guarded media rule: must NOT flag MOB-KEYBOARD-MEDIA. */
+  @media (max-height: 480px) and (min-width: 520px) {
+    #sheet { width: 320px; }
+  }
+</style>
+</head>
+<body>
+  <header id="top">
+    <nav aria-label="Header" style="display:flex;gap:2px;">
+      <button type="button" id="hud-a">Alerts (10)</button>
+      <button type="button" id="hud-b">Filters</button>
+    </nav>
+  </header>
+  <button type="button" class="maplibregl-marker" id="pin-1" aria-label="Station 1">S1</button>
+  <main>
+    <h1>Map shell</h1>
+    <button type="button" id="open-sheet">Open dialog</button>
+    <div id="hold-target" role="button" tabindex="0">Hold action</div>
+    <p id="gesture-log">idle</p>
+  </main>
+  <div id="sheet" role="dialog" aria-modal="true" aria-label="Filter sheet" hidden>
+    <label for="sheet-input">Search</label>
+    <input id="sheet-input" type="text" placeholder="Type to search">
+    <button type="button" id="close-sheet">Close</button>
+  </div>
+  <div id="touch-menu" role="menu" hidden>Touch context menu</div>
+  <script>
+    const sheet = document.getElementById('sheet');
+    document.getElementById('open-sheet').addEventListener('click', () => { sheet.hidden = false; });
+    document.getElementById('close-sheet').addEventListener('click', () => { sheet.hidden = true; });
+    const holdTarget = document.getElementById('hold-target');
+    const menu = document.getElementById('touch-menu');
+    const log = document.getElementById('gesture-log');
+    let timer = null;
+    holdTarget.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') {
+        timer = setTimeout(() => { menu.hidden = false; log.textContent = 'touch-menu-open'; }, 350);
+      } else {
+        log.textContent = 'mouse-ignored';
+      }
+    });
+    holdTarget.addEventListener('pointerup', () => clearTimeout(timer));
+  </script>
+</body>
+</html>

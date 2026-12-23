@@ -25,6 +25,100 @@
     "url": {
       "type": "string"
     },
+    "mobileEngine": {
+      "type": "string",
+      "enum": [
+        "chromium",
+        "webkit",
+        "both",
+        "android-cdp"
+      ],
+      "description": "Mobile runtime engine mode used for probe-matrix.mjs"
+    },
+    "engines": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "chromium",
+          "webkit",
+          "android-cdp"
+        ]
+      },
+      "description": "Distinct browser engines executed during the probe"
+    },
+    "viewportContexts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "engine": {
+            "type": "string",
+            "enum": [
+              "chromium",
+              "webkit",
+              "android-cdp"
+            ]
+          },
+          "isMobile": {
+            "type": "boolean"
+          },
+          "hasTouch": {
+            "type": "boolean"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "minimum": 1
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "userAgent": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "Viewport emulation/device context metadata from probe.json"
+    },
+    "secureContext": {
+      "type": "object",
+      "description": "Android CDP secure-context and PWA capability telemetry from probe.json",
+      "properties": {
+        "origin": {
+          "type": "string"
+        },
+        "isSecureContext": {
+          "type": "boolean"
+        },
+        "hasGeolocation": {
+          "type": "boolean"
+        },
+        "hasClipboard": {
+          "type": "boolean"
+        },
+        "manifestHref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifestOk": {
+          "type": "boolean"
+        }
+      }
+    },
+    "faults": {
+      "type": [
+        "array",
+        "object"
+      ],
+      "description": "Optional fault-injection scenario metadata and outcomes from --faults runs (probe.json and/or stories-run.json)"
+    },
     "inputs": {
       "type": "object",
       "required": [
@@ -135,7 +229,8 @@
         ],
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "Catalog, probe, story, or static finding ID. Mobile check IDs: MOB-INPUT, MOB-VIEWPORT-HEIGHT, MOB-KEYBOARD-OCCLUDE, MOB-KEYBOARD-COLLAPSE, MOB-KEYBOARD-MEDIA, MOB-HOVERONLY, MOB-TOUCH-ACTION, MOB-VIEWPORT-ZOOM, MOB-SAFEAREA, MOB-OVERSCROLL, ERG-TARGET, ERG-SPACING. Fault-injection check IDs: ERR-RAW-LEAK, ERR-STUCK-LOADING, ERR-NO-RECOVERY, ERR-FORM-WIPE."
           },
           "severity": {
             "enum": [
@@ -152,7 +247,17 @@
             "type": "string"
           },
           "domain": {
-            "type": "string"
+            "type": "string",
+            "description": "Finding domain (e.g., LAYOUT, A11Y, FLOWS, MOBILE, STATES, IA, VH, SNR, PD, MC, CL, CX). MOB-* checks default to MOBILE; ERR-* checks default to STATES."
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "chromium",
+              "webkit",
+              "android-cdp"
+            ],
+            "description": "Browser engine that observed this finding (when engine-specific)"
           },
           "status": {
             "enum": [

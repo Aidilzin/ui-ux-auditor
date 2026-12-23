@@ -11,6 +11,11 @@
  *   TYP-CLIP, LAY-COLLIDE      (moved verbatim from probe-matrix runLayoutInvariants)
  *   LAY-DEADSPACE              floating chrome bars mostly empty on one side
  *   IA-BURIED-SIBLINGS         one child floods a scrollable panel, siblings buried below the fold
+ *   CX-EMOJI-OVERUSE           system/colored emojis used as primary UI iconography
+ *   TYP-WALL-OF-TEXT           raw unstructured or ALL-CAPS text walls inside panels/alerts
+ *   MAP-MARKER-QUALITY         DOM map marker badge contrast, overflow, and teardrop anchoring
+ *   MOB-* (mobile/touch only)  MOB-INPUT, MOB-VIEWPORT-HEIGHT, MOB-KEYBOARD-OCCLUDE,
+ *                              MOB-HOVERONLY, MOB-TOUCH-ACTION, MOB-VIEWPORT-ZOOM
  * Measurement modes used by smoke-spec --run: 'bars', 'panel-tag', 'panel-measure', 'settle', 'active'.
  */
 
@@ -128,7 +133,247 @@ export function checkMarkerBadge({ contrastRatio = null, overflowPx = 0, isTeard
   return { ok: issues.length === 0, issues };
 }
 
-export const HELPERS = { intervalCoverage, groupRows, strandedSeparators, perfSeverity, panelShift, boxOverlap, extractEmojis, analyzeTextWall, checkMarkerBadge };
+/**
+ * Parse a `<meta name="viewport">` content attribute and detect pinch-zoom locks.
+ * Flags `user-scalable=no|0|false` or numeric `maximum-scale < 2`.
+ * @returns {{ hasUserScalableNo:boolean, maxScale:number|null, zoomLocked:boolean, issues:string[], directives:Record<string,string> }}
+ */
+export function parseViewportMeta(content) {
+  const raw = String(content || '').trim();
+  const directives = {};
+  const issues = [];
+  let hasUserScalableNo = false;
+  let maxScale = null;
+  if (raw) {
+    for (const part of raw.split(/[,;]+/)) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (!key) continue;
+      directives[key] = val;
+      if (key === 'user-scalable' && (val === 'no' || val === '0' || val === 'false')) {
+        hasUserScalableNo = true;
+        issues.push(`user-scalable=${val}`);
+      } else if (key === 'maximum-scale') {
+        const num = Number(val);
+        if (Number.isFinite(num)) {
+          maxScale = num;
+          if (num < 2) issues.push(`maximum-scale=${val} (< 2)`);
+        }
+      }
+    }
+  }
+  return { hasUserScalableNo, maxScale, zoomLocked: hasUserScalableNo || (maxScale !== null && maxScale < 2), issues, directives };
+}
+
+/** True when CSS declaration text includes a dynamic/small/large viewport unit, -webkit-fill-available, or safe-area inset. */
+export function hasModernViewportUnit(cssText) {
+  return /\b\d+(?:\.\d+)?(?:dvh|svh|lvh|dvb|svb|lvb)\b|-webkit-fill-available|safe-area-inset-/i.test(String(cssText || ''));
+}
+
+/** True when CSS declaration text sizes height/min-height/max-height using static `100vh`. */
+export function usesFullViewportVh(cssText) {
+  return /(?:^|;|\s)(?:min-|max-)?height\s*:\s*[^;]*\b100vh\b/i.test(String(cssText || ''));
+}
+
+/** True when an element is a text-entry control susceptible to iOS auto-zoom or soft-keyboard occlusion. */
+export function isTextEntryInput(tagName, type = 'text', isContentEditable = false) {
+  if (isContentEditable) return true;
+  const tag = String(tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag !== 'INPUT') return false;
+  const t = String(type || 'text').trim().toLowerCase();
+  return !['hidden', 'checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'image', 'file', 'color'].includes(t);
+}
+
+/** Check touch-action and overscroll-behavior guards for horizontal scrollers, interactive canvases/maps, and drawers. */
+export function hasTouchActionGuard(kind, touchAction = 'auto', overscrollX = 'auto', overscrollY = 'auto') {
+  const issues = [];
+  const ta = String(touchAction || 'auto').trim().toLowerCase();
+  const ox = String(overscrollX || 'auto').trim().toLowerCase();
+  const oy = String(overscrollY || 'auto').trim().toLowerCase();
+  const hasTa = ta !== '' && ta !== 'auto';
+  const hasOx = ox === 'contain' || ox === 'none';
+  const hasOy = oy === 'contain' || oy === 'none';
+  if (kind === 'hscroll') {
+    if (!hasTa || !/\b(pan-x|pan-y|none|manipulation)\b/.test(ta)) issues.push(`touch-action: ${ta || 'auto'}`);
+    if (!hasOx && !hasOy) issues.push(`overscroll-behavior: ${ox || 'auto'}`);
+  } else if (kind === 'canvas' || kind === 'map') {
+    if (!hasTa || !/\b(pan-x|pan-y|none|manipulation)\b/.test(ta)) issues.push(`touch-action: ${ta || 'auto'}`);
+  } else if (kind === 'drawer') {
+    if (!hasOy) issues.push(`overscroll-behavior-y: ${oy || 'auto'}`);
+  }
+  return issues;
+}
+
+/**
+ * Detect whether an overlay/modal/sheet collapsed significantly in width under soft-keyboard shrink.
+ * Only flags overlays whose baseline width is >= 180px and shrunk width < baseline * (1 - threshold).
+ * @returns {{ collapsed:boolean, shrinkPct:number, ratio:number }}
+ */
+export function detectOverlayCollapse(baselineWidth, shrunkWidth, threshold = 0.3) {
+  if (typeof baselineWidth !== 'number' || !Number.isFinite(baselineWidth) || baselineWidth < 180) {
+    return { collapsed: false, shrinkPct: 0, ratio: 1 };
+  }
+  if (typeof shrunkWidth !== 'number' || !Number.isFinite(shrunkWidth)) {
+    return { collapsed: false, shrinkPct: 0, ratio: 1 };
+  }
+  const safeShrunk = Math.max(0, shrunkWidth);
+  const ratio = safeShrunk / baselineWidth;
+  const shrinkPct = Math.max(0, Math.round((1 - ratio) * 100));
+  return { collapsed: safeShrunk < baselineWidth * (1 - threshold), shrinkPct, ratio };
+}
+
+/**
+ * Analyze a @media rule for unguarded height/landscape conditions that alter structural layout geometry
+ * on overlay/modal/sheet/drawer/dialog/fixed selectors (soft-keyboard collapse risk).
+ * @returns {{ risky:boolean, reason?:string, props?:string[] }}
+ */
+export function analyzeKeyboardMediaRule(mediaText, selectorText, cssText) {
+  const media = String(mediaText || '').trim();
+  const sel = String(selectorText || '').trim();
+  const css = String(cssText || '').trim();
+  if (!media || !sel || !css) return { risky: false };
+  const OVERLAY_SEL = /\b(?:dialog|modal|sheet|drawer|overlay|popover|panel|backdrop|fixed)\b|role\s*=\s*["']?(?:alert)?dialog["']?|aria-modal|data-(?:sheet|drawer|modal|dialog|panel|overlay)/i;
+  if (!OVERLAY_SEL.test(sel)) return { risky: false };
+  const toPx = (numStr, unit) => {
+    const n = Number(numStr);
+    if (!Number.isFinite(n)) return 0;
+    const u = String(unit || 'px').toLowerCase();
+    return u === 'em' || u === 'rem' ? n * 16 : n;
+  };
+  let unguardedBranch = null;
+  for (const rawBranch of media.split(',')) {
+    const branch = rawBranch.trim();
+    if (!branch) continue;
+    const hasHeightOrLandscape = /\bmax-height\s*:/i.test(branch) || /\borientation\s*:\s*landscape\b/i.test(branch);
+    if (!hasHeightOrLandscape) continue;
+    let guarded = false;
+    const minWidthRe = /\bmin-width\s*:\s*([\d.]+)\s*(px|em|rem)?\b/gi;
+    let m;
+    while ((m = minWidthRe.exec(branch))) {
+      if (toPx(m[1], m[2]) >= 500) { guarded = true; break; }
+    }
+    if (!guarded) {
+      const rangeGtRe = /\bwidth\s*>=?\s*([\d.]+)\s*(px|em|rem)?\b/gi;
+      while ((m = rangeGtRe.exec(branch))) {
+        if (toPx(m[1], m[2]) >= 500) { guarded = true; break; }
+      }
+    }
+    if (!guarded) {
+      const rangeLtRe = /\b([\d.]+)\s*(px|em|rem)?\s*<=?\s*width\b/gi;
+      while ((m = rangeLtRe.exec(branch))) {
+        if (toPx(m[1], m[2]) >= 500) { guarded = true; break; }
+      }
+    }
+    if (!guarded) { unguardedBranch = branch; break; }
+  }
+  if (!unguardedBranch) return { risky: false };
+  const STRUCT_PROPS = new Set([
+    'width', 'max-width', 'min-width', 'left', 'right',
+    'flex-direction', 'grid-template', 'grid-template-columns', 'grid-template-rows', 'grid-template-areas',
+  ]);
+  const props = [];
+  for (const decl of css.split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon === -1) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    const val = decl.slice(colon + 1).trim();
+    if (val && STRUCT_PROPS.has(prop) && !props.includes(prop)) props.push(prop);
+  }
+  if (!props.length) return { risky: false };
+  return {
+    risky: true,
+    reason: `unguarded @media (${unguardedBranch}) alters ${props.join(', ')} on ${sel}`,
+    props,
+  };
+}
+
+/**
+ * Parse declared overscroll-behavior / overscroll-behavior-x / overscroll-behavior-y from CSS declaration text.
+ * Supports shorthand (1-value or 2-value) and longhands. Returns normalized values or null.
+ * @returns {{ x:string|null, y:string|null }}
+ */
+export function parseDeclaredOverscroll(cssText) {
+  let x = null;
+  let y = null;
+  const VALID = /^(auto|contain|none)$/;
+  for (const decl of String(cssText || '').split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon === -1) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    const rawVal = decl.slice(colon + 1).replace(/!important/gi, '').trim().toLowerCase();
+    if (!rawVal) continue;
+    if (prop === 'overscroll-behavior') {
+      const parts = rawVal.split(/\s+/).filter(Boolean);
+      const v1 = parts[0] && VALID.test(parts[0]) ? parts[0] : null;
+      const v2 = parts[1] && VALID.test(parts[1]) ? parts[1] : v1;
+      if (v1) { x = v1; y = v2; }
+    } else if (prop === 'overscroll-behavior-x') {
+      if (VALID.test(rawVal)) x = rawVal;
+    } else if (prop === 'overscroll-behavior-y') {
+      if (VALID.test(rawVal)) y = rawVal;
+    }
+  }
+  return { x, y };
+}
+
+/** True when an element is (or sits inside) a DOM map marker pin. */
+export function isMapMarkerEl(el) {
+  if (!el) return false;
+  const SEL = '.maplibregl-marker, .leaflet-marker-icon, [data-marker], [data-pin-shape="teardrop"]';
+  if (typeof el.closest === 'function') {
+    try { return !!el.closest(SEL); } catch { /* fall through */ }
+  }
+  if (typeof el.matches === 'function') {
+    try { return !!el.matches(SEL); } catch { /* fall through */ }
+  }
+  const cls = String(el.className?.baseVal ?? el.className ?? '');
+  if (/\b(maplibregl-marker|leaflet-marker-icon)\b/.test(cls)) return true;
+  if (el.dataset && (el.dataset.marker !== undefined || el.dataset.pinShape === 'teardrop')) return true;
+  return false;
+}
+
+/** True when an ERG-SPACING pair should be exempt (a map marker adjacent to fixed chrome). */
+export function shouldExemptSpacingPair(aIsMarker, aIsFixedChrome, bIsMarker, bIsFixedChrome) {
+  return Boolean((aIsMarker && bIsFixedChrome) || (bIsMarker && aIsFixedChrome));
+}
+
+/**
+ * Detect visible leaks of raw runtime values: standalone NaN, undefined, [object Object],
+ * JS stack traces / Error types, or unformatted JSON payloads.
+ * @returns {{ leaked:boolean, kinds:string[], matches:string[] }}
+ */
+export function detectRawLeaks(text) {
+  const s = String(text || '');
+  if (!s.trim()) return { leaked: false, kinds: [], matches: [] };
+  const rules = [
+    ['NaN', /\bNaN\b/],
+    ['undefined', /\bundefined\b/],
+    ['object-string', /\[object (?:Object|Array|Promise|Error|Undefined|Null)\]/],
+    ['stack-trace', /\bat\s+\S+\s+\([^)]+:\d+:\d+\)/],
+    ['js-error', /\b(?:TypeError|ReferenceError|SyntaxError|RangeError):/],
+    ['raw-json', /^\s*[\{\[]\s*"[A-Za-z0-9_-]+"\s*:/m],
+  ];
+  const kinds = [];
+  const matches = [];
+  for (const [kind, re] of rules) {
+    const m = re.exec(s);
+    if (m) {
+      kinds.push(kind);
+      matches.push(m[0].trim().slice(0, 60));
+    }
+  }
+  return { leaked: kinds.length > 0, kinds, matches };
+}
+
+export const HELPERS = {
+  intervalCoverage, groupRows, strandedSeparators, perfSeverity, panelShift, boxOverlap,
+  extractEmojis, analyzeTextWall, checkMarkerBadge,
+  parseViewportMeta, hasModernViewportUnit, usesFullViewportVh, isTextEntryInput, hasTouchActionGuard,
+  detectOverlayCollapse, analyzeKeyboardMediaRule, parseDeclaredOverscroll, isMapMarkerEl, shouldExemptSpacingPair, detectRawLeaks,
+};
 
 /** The helper object as a JS source expression (each helper is self-contained). */
 export function helpersSource() {
@@ -535,6 +780,622 @@ async function inPage(opts, h) {
     }
   }
 
+  // ---- Tier 2 mobile-only checks (strictly guarded to mobile/touch contexts) ----
+  const isMobileCtx = opts.isMobile === true || opts.hasTouch === true;
+  if (isMobileCtx) {
+    let collectedRules = null;
+    let unreadableSheets = 0;
+    const getRules = () => {
+      if (collectedRules) return collectedRules;
+      collectedRules = [];
+      const walk = (list) => {
+        for (const rule of list) {
+          if (rule.media && rule.conditionText !== undefined && !window.matchMedia(rule.media.mediaText).matches) continue;
+          if (rule.selectorText !== undefined) collectedRules.push(rule);
+          if (rule.cssRules?.length && rule.selectorText === undefined) walk(rule.cssRules);
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { walk(sheet.cssRules); } catch { unreadableSheets++; }
+      }
+      return collectedRules;
+    };
+    const isVisibleControl = (el) => {
+      if (!shown(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && (el.offsetParent !== null || getComputedStyle(el).position === 'fixed');
+    };
+    const isOccludedByFixedChrome = (el, r) => {
+      if (r.width < 2 || r.height < 2) return null;
+      const cx = Math.min(vw - 1, Math.max(1, r.left + r.width / 2));
+      const cy = Math.min(vh - 1, Math.max(1, r.top + r.height / 2));
+      const hit = document.elementFromPoint(cx, cy);
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+      for (let n = hit; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+        const ncs = getComputedStyle(n);
+        if ((ncs.position === 'fixed' || ncs.position === 'sticky') && !n.contains(el) && !el.contains(n)) {
+          return sampleOf(n, n.getBoundingClientRect()).selector;
+        }
+      }
+      return null;
+    };
+
+    // MOB-INPUT (P1): visible text-entry input/textarea/select with computed font-size < 16px (iOS Safari auto-zoom).
+    if (want.has('MOB-INPUT')) {
+      const smallInputs = [];
+      for (const el of document.querySelectorAll('input, textarea, select')) {
+        if (!h.isTextEntryInput(el.tagName, el.type, false)) continue;
+        if (!isVisibleControl(el)) continue;
+        const fs = parseFloat(getComputedStyle(el).fontSize);
+        if (fs < 16) smallInputs.push({ ...sampleOf(el, el.getBoundingClientRect()), fontSizePx: fs });
+      }
+      if (smallInputs.length) {
+        defects.push({ id: 'MOB-INPUT', domain: 'MOBILE', severity: 'P1', selector: 'input', count: smallInputs.length, samples: samplesOf(smallInputs),
+          detail: `Mobile form inputs < 16px (iOS auto-zoom): ${brief(smallInputs)}` });
+      }
+    }
+
+    // MOB-VIEWPORT-HEIGHT: resting static 100vh without dvh/svh/lvh/-webkit-fill-available/safe-area (P2),
+    // or dynamic-chrome shrunk pass where bottom-pinned chrome is clipped or collides with top chrome (P1).
+    if (want.has('MOB-VIEWPORT-HEIGHT')) {
+      if (opts.dynamicChrome === true) {
+        const origH = typeof opts.originalHeight === 'number' && opts.originalHeight > vh ? opts.originalHeight : vh;
+        const pinned = [];
+        for (const el of document.querySelectorAll('body *')) {
+          const cs = getComputedStyle(el);
+          if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+          if (!shown(el) || el.tagName === 'CANVAS') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width * r.height < 100) continue;
+          // Skip full-screen app shells/backdrops spanning most of the viewport.
+          if (r.width >= 0.9 * vw && r.height >= 0.6 * origH) continue;
+          pinned.push({ el, r, cs });
+        }
+        const outerPinned = pinned.filter((p) => !pinned.some((o) => o !== p && o.el.contains(p.el)));
+        const topBars = outerPinned.filter((p) => p.r.top <= 24 && p.r.height < vh * 0.4 && p.r.bottom > 0);
+        const clipped = [];
+        for (const p of outerPinned) {
+          const { el, r } = p;
+          const isBottomClipped = (r.bottom > vh + 2 || r.top >= vh - 4) && r.top < origH + 4 && r.bottom > 0;
+          let collidesTop = null;
+          if (r.top > 24 || r.bottom >= vh - 24) {
+            for (const t of topBars) {
+              if (t.el === el || related(t.el, el)) continue;
+              if (h.boxOverlap(boxOf(r), boxOf(t.r), 4)) { collidesTop = sampleOf(t.el, t.r).selector; break; }
+            }
+          }
+          if (isBottomClipped || collidesTop) {
+            const smp = sampleOf(el, r);
+            const reason = collidesTop ? `collides with ${collidesTop}` : `clipped below shrunk viewport ${vh}px (bottom ${Math.round(r.bottom)}px)`;
+            clipped.push({ ...smp, reason });
+          }
+        }
+        if (clipped.length) {
+          defects.push({ id: 'MOB-VIEWPORT-HEIGHT', domain: 'MOBILE', severity: 'P1', selector: 'viewport:dynamic-chrome', count: clipped.length, samples: samplesOf(clipped),
+            detail: `Bottom-pinned chrome clipped or colliding under shrunk dynamic viewport (${vh}px): ${clipped.slice(0, 3).map((c) => `${c.selector} (${c.reason})`).join('; ')}` });
+        }
+      } else {
+        const rules = getRules();
+        const selectorCss = new Map();
+        for (const rule of rules) {
+          const txt = rule.style.cssText || '';
+          for (const selPart of rule.selectorText.split(',')) {
+            const s = selPart.trim();
+            if (!s) continue;
+            selectorCss.set(s, `${selectorCss.get(s) || ''};${txt}`);
+          }
+        }
+        const vhHits = [];
+        const seenVh = new Set();
+        const checkElementVh = (el, combinedCss) => {
+          if (seenVh.has(el) || !shown(el) || el.tagName === 'CANVAS') return;
+          if (!h.usesFullViewportVh(combinedCss) || h.hasModernViewportUnit(combinedCss)) return;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return;
+          const cs = getComputedStyle(el);
+          const tallShell = r.height >= 0.75 * vh && r.width >= 0.5 * vw;
+          const bottomFixed = (cs.position === 'fixed' || cs.position === 'sticky') && vh - r.bottom <= 24 && r.height >= 32;
+          if (!tallShell && !bottomFixed) return;
+          seenVh.add(el);
+          vhHits.push(sampleOf(el, r));
+        };
+        const cssForEl = (el) => {
+          const parts = [el.getAttribute('style') || ''];
+          for (const rule of rules) {
+            try { if (el.matches(rule.selectorText)) parts.push(rule.style.cssText || ''); } catch { /* complex selector */ }
+          }
+          return parts.join(';');
+        };
+        for (const [selText, cssText] of selectorCss.entries()) {
+          if (!h.usesFullViewportVh(cssText)) continue;
+          let matched = [];
+          try { matched = [...document.querySelectorAll(selText)]; } catch { continue; }
+          for (const el of matched) checkElementVh(el, cssForEl(el));
+        }
+        for (const el of document.querySelectorAll('[style*="vh" i]')) {
+          checkElementVh(el, cssForEl(el));
+        }
+        if (vhHits.length) {
+          defects.push({ id: 'MOB-VIEWPORT-HEIGHT', domain: 'MOBILE', severity: 'P2', selector: 'css:100vh', count: vhHits.length, samples: samplesOf(vhHits),
+            detail: `Full-height shell uses static 100vh without dvh/svh/lvh or safe-area protection: ${brief(vhHits)}${unreadableSheets ? ` (${unreadableSheets} cross-origin stylesheet(s) unreadable)` : ''}` });
+        }
+      }
+    }
+
+    // MOB-KEYBOARD-OCCLUDE (P1): under simulated soft-keyboard height crush, check focused text input
+    // and primary action button of a fixed/non-scrollable enclosing form or dialog.
+    if (want.has('MOB-KEYBOARD-OCCLUDE') && opts.keyboardHeight) {
+      const hits = [];
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement &&
+          h.isTextEntryInput(active.tagName, active.type, active.isContentEditable) && isVisibleControl(active)) {
+        const ar = active.getBoundingClientRect();
+        if (ar.bottom > vh - 2 || ar.top < 0) {
+          hits.push({ ...sampleOf(active, ar), reason: `focused input clipped in ${vh}px keyboard viewport (top ${Math.round(ar.top)}, bottom ${Math.round(ar.bottom)})` });
+        } else {
+          const cover = isOccludedByFixedChrome(active, ar);
+          if (cover) hits.push({ ...sampleOf(active, ar), reason: `focused input covered by ${cover}` });
+        }
+        const host = active.closest('form, dialog, [role="dialog"], [aria-modal="true"]');
+        if (host) {
+          const hcs = getComputedStyle(host);
+          const fixedOrPinned = hcs.position === 'fixed' || hcs.position === 'sticky' ||
+            (host.matches('dialog[open], [role="dialog"], [aria-modal="true"]') && !/auto|scroll/.test(hcs.overflowY) && host.scrollHeight <= host.clientHeight + 4);
+          if (fixedOrPinned) {
+            const actionSel = 'button[type="submit"], input[type="submit"], button[data-primary], button[aria-label*="close" i], button:not([type="button"]):not([type="reset"])';
+            for (const btn of host.querySelectorAll(actionSel)) {
+              if (btn === active || !isVisibleControl(btn)) continue;
+              const br = btn.getBoundingClientRect();
+              if (br.bottom > vh - 2 || br.top < 0) {
+                hits.push({ ...sampleOf(btn, br), reason: `primary action outside ${vh}px keyboard viewport (bottom ${Math.round(br.bottom)})` });
+                break;
+              }
+              const cover = isOccludedByFixedChrome(btn, br);
+              if (cover) {
+                hits.push({ ...sampleOf(btn, br), reason: `primary action covered by ${cover}` });
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (hits.length) {
+        defects.push({ id: 'MOB-KEYBOARD-OCCLUDE', domain: 'MOBILE', severity: 'P1', selector: 'keyboard:occlude', count: hits.length, samples: samplesOf(hits),
+          detail: `Focused input or primary action occluded under simulated keyboard (${vh}px viewport): ${hits.slice(0, 3).map((x) => `${x.selector} (${x.reason})`).join('; ')}` });
+      }
+    }
+
+    // MOB-KEYBOARD-COLLAPSE (P1): baseline overlay/modal/sheet shrinks >30% in width under simulated keyboard.
+    if (want.has('MOB-KEYBOARD-COLLAPSE') && opts.keyboardHeight && Array.isArray(opts.baselineOverlays)) {
+      const collapsed = [];
+      for (const base of opts.baselineOverlays) {
+        if (!base || typeof base.width !== 'number' || base.width < 180) continue;
+        let el = null;
+        if (base.idx !== undefined && base.idx !== null) {
+          el = document.querySelector(`[data-audit-overlay="${base.idx}"]`);
+        }
+        if (!el && base.selector) {
+          try {
+            const cand = document.querySelector(base.selector);
+            if (cand && shown(cand)) el = cand;
+          } catch { /* invalid selector */ }
+        }
+        if (!el || !el.isConnected || !shown(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const res = h.detectOverlayCollapse(base.width, r.width, 0.3);
+        if (res.collapsed) {
+          collapsed.push({
+            selector: base.selector || sampleOf(el, r).selector,
+            baselineWidth: Math.round(base.width),
+            shrunkWidth: Math.round(r.width),
+            shrinkPct: res.shrinkPct,
+          });
+        }
+      }
+      if (collapsed.length) {
+        defects.push({
+          id: 'MOB-KEYBOARD-COLLAPSE',
+          domain: 'MOBILE',
+          severity: 'P1',
+          selector: 'keyboard:overlay-collapse',
+          count: collapsed.length,
+          samples: samplesOf(collapsed),
+          detail: `Overlay/modal/sheet collapsed >30% in width under simulated keyboard (${vh}px viewport): ${collapsed.slice(0, 3).map((c) => `${c.selector} (${c.baselineWidth}px -> ${c.shrunkWidth}px, -${c.shrinkPct}%)`).join('; ')}`,
+        });
+      }
+    }
+
+    // MOB-KEYBOARD-MEDIA (P2): unguarded max-height / orientation:landscape @media rules altering structural
+    // geometry on overlay/modal/sheet/drawer/dialog/fixed selectors (soft-keyboard collapse risk).
+    if (want.has('MOB-KEYBOARD-MEDIA')) {
+      const risky = [];
+      const seenRisk = new Set();
+      let unreadableMediaSheets = 0;
+      const walkMedia = (list, mediaStack) => {
+        for (const rule of list) {
+          if (rule.media && rule.conditionText !== undefined) {
+            walkMedia(rule.cssRules || [], [...mediaStack, rule.media.mediaText || rule.conditionText]);
+            continue;
+          }
+          if (rule.selectorText !== undefined && mediaStack.length > 0) {
+            const mediaText = mediaStack.join(' and ');
+            const cssText = rule.style?.cssText || '';
+            if (!cssText) continue;
+            for (const rawSel of rule.selectorText.split(',')) {
+              const selPart = rawSel.trim();
+              if (!selPart) continue;
+              let res = h.analyzeKeyboardMediaRule(mediaText, selPart, cssText);
+              if (!res.risky) {
+                let domOverlay = false;
+                try {
+                  for (const el of document.querySelectorAll(selPart)) {
+                    const cs = getComputedStyle(el);
+                    if (cs.position === 'fixed' || el.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-sheet], [data-drawer], [data-modal]')) {
+                      domOverlay = true;
+                      break;
+                    }
+                  }
+                } catch { /* complex selector */ }
+                if (domOverlay) res = h.analyzeKeyboardMediaRule(mediaText, `${selPart} dialog`, cssText);
+              }
+              if (res.risky) {
+                const key = `${mediaText}::${selPart}`;
+                if (!seenRisk.has(key)) {
+                  seenRisk.add(key);
+                  risky.push({ selector: selPart.slice(0, 80), media: mediaText.slice(0, 80), props: res.props, width: 0, height: 0 });
+                }
+              }
+            }
+          } else if (rule.cssRules?.length && rule.selectorText === undefined) {
+            walkMedia(rule.cssRules, mediaStack);
+          }
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { walkMedia(sheet.cssRules, []); } catch { unreadableMediaSheets++; }
+      }
+      if (risky.length) {
+        defects.push({
+          id: 'MOB-KEYBOARD-MEDIA',
+          domain: 'MOBILE',
+          severity: 'P2',
+          selector: 'css:keyboard-media',
+          count: risky.length,
+          samples: samplesOf(risky),
+          detail: `Unguarded height/landscape @media rule alters overlay/fixed layout geometry without min-width guard: ${risky.slice(0, 3).map((x) => `${x.selector} (${x.media}: ${x.props.join(', ')})`).join('; ')}${unreadableMediaSheets ? ` (${unreadableMediaSheets} cross-origin stylesheet(s) unreadable)` : ''}`,
+        });
+      }
+    }
+
+    // MOB-HOVERONLY (P2): (a) CSS :hover rules revealing UI with no focus/active/expanded/open twin,
+    // (b) SVG child <title>-only tooltips and icon-only controls relying exclusively on HTML title="...".
+    if (want.has('MOB-HOVERONLY')) {
+      const rules = getRules();
+      const twinBase = new Set();
+      const ALT_SRC = ':(focus-within|focus-visible|focus|active)\\b|\\[aria-expanded[^\\]]*\\]|\\[open\\]|\\.(open|active|show|is-open|expanded)\\b';
+      const ALT_TEST = new RegExp(ALT_SRC, 'i');
+      const ALT_ALL = new RegExp(ALT_SRC, 'gi');
+      const parts = (rule) => rule.selectorText.split(',').map((s) => s.trim());
+      for (const rule of rules) for (const s of parts(rule)) if (ALT_TEST.test(s)) twinBase.add(s.replace(ALT_ALL, '').replace(/\s+/g, ' ').trim());
+      const REVEAL = /\b(display\s*:\s*(block|flex|grid|inline-block|inline-flex|inline)\b|visibility\s*:\s*visible|opacity\s*:\s*(1|0?\.[5-9]\d*)\b|pointer-events\s*:\s*auto|max-height\s*:\s*[1-9])/i;
+      const hoverOnly = [];
+      for (const rule of rules) {
+        const css = rule.style.cssText;
+        if (!REVEAL.test(css)) continue;
+        for (const s of parts(rule)) {
+          if (!/:hover\b/.test(s) || /:(focus|active)/.test(s)) continue;
+          const base = s.replace(/:hover\b/g, '').replace(/\s+/g, ' ').trim();
+          if (twinBase.has(base)) continue;
+          let present = false;
+          try { present = !!document.querySelector(base); } catch { /* complex selector */ }
+          if (present && hoverOnly.length < 50) hoverOnly.push({ selector: s.slice(0, 80), text: css.slice(0, 40), width: 0, height: 0 });
+        }
+      }
+      // (b) SVG child <title> hover-only tooltips (root svg > title is accessible name, ignored).
+      for (const titleEl of document.querySelectorAll('svg title')) {
+        if (hoverOnly.length >= 50) break;
+        const text = (titleEl.textContent || '').trim();
+        if (!text) continue;
+        const parent = titleEl.parentElement;
+        if (!parent || parent.tagName.toLowerCase() === 'svg') continue;
+        const svg = parent.closest('svg');
+        if (!svg || svg.getAttribute('aria-hidden') === 'true' || !shown(svg)) continue;
+        if (parent.hasAttribute('aria-label') || parent.hasAttribute('aria-describedby') || parent.hasAttribute('data-tooltip')) continue;
+        hoverOnly.push({ ...sampleOf(parent, parent.getBoundingClientRect()), text: text.slice(0, 40) });
+      }
+      // Icon-only HTML controls relying exclusively on title="..." attribute.
+      for (const el of document.querySelectorAll('a[title], button[title], [role="button"][title]')) {
+        if (hoverOnly.length >= 50) break;
+        const title = (el.getAttribute('title') || '').trim();
+        if (!title || !isVisibleControl(el)) continue;
+        if (el.getAttribute('aria-label')?.trim() || el.getAttribute('aria-labelledby')?.trim() ||
+            el.getAttribute('aria-describedby')?.trim() || el.hasAttribute('aria-expanded') ||
+            el.hasAttribute('data-tooltip') || el.hasAttribute('data-popover')) continue;
+        const visibleText = (el.innerText || el.textContent || '').trim();
+        if (visibleText) continue;
+        hoverOnly.push({ ...sampleOf(el, el.getBoundingClientRect()), text: title.slice(0, 40) });
+      }
+      if (hoverOnly.length) {
+        defects.push({ id: 'MOB-HOVERONLY', domain: 'MOBILE', severity: 'P2', selector: 'css:hover', count: hoverOnly.length, samples: samplesOf(hoverOnly),
+          detail: `UI revealed only on :hover (no focus/tap path): ${hoverOnly.slice(0, 3).map((x) => x.selector).join('; ')}${unreadableSheets ? ` (${unreadableSheets} cross-origin stylesheet(s) unreadable)` : ''}` });
+      }
+    }
+
+    // MOB-TOUCH-ACTION (P2): horizontal scrollers, open drawers/sheets, and interactive canvases/maps
+    // lacking touch-action or overscroll-behavior guards.
+    if (want.has('MOB-TOUCH-ACTION')) {
+      const touchHits = [];
+      const seenTouch = new Set();
+      const effectiveOverscroll = (el, cs) => {
+        let ox = cs.overscrollBehaviorX;
+        let oy = cs.overscrollBehaviorY;
+        if (opts.engine === 'webkit' && (ox === 'auto' || oy === 'auto')) {
+          const rules = getRules();
+          let dx = null;
+          let dy = null;
+          for (const rule of rules) {
+            const css = rule.style?.cssText || '';
+            if (!/overscroll-behavior/i.test(css)) continue;
+            try {
+              if (!el.matches(rule.selectorText)) continue;
+            } catch { continue; }
+            const parsed = h.parseDeclaredOverscroll(css);
+            if (parsed.x) dx = parsed.x;
+            if (parsed.y) dy = parsed.y;
+          }
+          const inlineCss = el.getAttribute('style') || '';
+          if (/overscroll-behavior/i.test(inlineCss)) {
+            const parsed = h.parseDeclaredOverscroll(inlineCss);
+            if (parsed.x) dx = parsed.x;
+            if (parsed.y) dy = parsed.y;
+          }
+          if (ox === 'auto' && dx) ox = dx;
+          if (oy === 'auto' && dy) oy = dy;
+        }
+        return { ox, oy };
+      };
+      // 1) Horizontal scrollers (exclude body/html and tiny elements).
+      for (const el of document.querySelectorAll('body *')) {
+        if (touchHits.length >= 50) break;
+        if (el.getAttribute('aria-hidden') === 'true' || !shown(el)) continue;
+        const cs = getComputedStyle(el);
+        if (cs.overflowX !== 'auto' && cs.overflowX !== 'scroll') continue;
+        if (el.clientWidth < 48 || el.clientHeight < 24 || el.scrollWidth <= el.clientWidth + 4) continue;
+        const { ox, oy } = effectiveOverscroll(el, cs);
+        const issues = h.hasTouchActionGuard('hscroll', cs.touchAction, ox, oy);
+        if (issues.length) {
+          seenTouch.add(el);
+          touchHits.push({ ...sampleOf(el, el.getBoundingClientRect()), issues });
+        }
+      }
+      // 2) Open scrollable drawers/sheets.
+      for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], [data-drawer], [data-sheet]')) {
+        if (touchHits.length >= 50) break;
+        if (!shown(dlg)) continue;
+        const dr = dlg.getBoundingClientRect();
+        if (dr.width === 0 || dr.height === 0) continue;
+        const scrollers = [dlg, ...dlg.querySelectorAll('*')].filter((n) => {
+          const ncs = getComputedStyle(n);
+          return /auto|scroll/.test(ncs.overflowY) && n.scrollHeight > n.clientHeight + 4;
+        });
+        for (const s of scrollers) {
+          if (seenTouch.has(s)) continue;
+          const scs = getComputedStyle(s);
+          const { ox, oy } = effectiveOverscroll(s, scs);
+          const issues = h.hasTouchActionGuard('drawer', scs.touchAction, ox, oy);
+          if (issues.length) {
+            seenTouch.add(s);
+            touchHits.push({ ...sampleOf(s, s.getBoundingClientRect()), issues });
+            break;
+          }
+        }
+      }
+      // 3) Interactive maps/canvases (skip aria-hidden decorative backgrounds and tiny nodes).
+      for (const el of document.querySelectorAll('canvas:not([aria-hidden="true"]), .maplibregl-map, .leaflet-container, [data-gesture]')) {
+        if (touchHits.length >= 50) break;
+        if (seenTouch.has(el) || !shown(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 40) continue;
+        const cs = getComputedStyle(el);
+        const { ox, oy } = effectiveOverscroll(el, cs);
+        const issues = h.hasTouchActionGuard('canvas', cs.touchAction, ox, oy);
+        if (issues.length) {
+          seenTouch.add(el);
+          touchHits.push({ ...sampleOf(el, r), issues });
+        }
+      }
+      if (touchHits.length) {
+        defects.push({ id: 'MOB-TOUCH-ACTION', domain: 'MOBILE', severity: 'P2', selector: 'touch:gesture', count: touchHits.length, samples: samplesOf(touchHits),
+          detail: `Missing touch-action or overscroll-behavior guard on interactive scroller/drawer/canvas: ${touchHits.slice(0, 3).map((x) => `${x.selector} (${x.issues.join(', ')})`).join('; ')}` });
+      }
+    }
+
+    // MOB-VIEWPORT-ZOOM (P1): <meta name="viewport"> disables pinch-zoom or caps maximum-scale < 2.
+    if (want.has('MOB-VIEWPORT-ZOOM')) {
+      const zoomHits = [];
+      for (const meta of document.querySelectorAll('meta[name="viewport" i]')) {
+        const content = meta.getAttribute('content') || '';
+        const parsed = h.parseViewportMeta(content);
+        if (parsed.zoomLocked) {
+          zoomHits.push({ selector: 'meta[name="viewport"]', text: content.slice(0, 80), width: 0, height: 0, issues: parsed.issues });
+        }
+      }
+      if (zoomHits.length) {
+        defects.push({ id: 'MOB-VIEWPORT-ZOOM', domain: 'MOBILE', severity: 'P1', selector: 'meta[name="viewport"]', count: zoomHits.length, samples: samplesOf(zoomHits),
+          detail: `Pinch-zoom disabled by viewport meta (${zoomHits[0].issues.join('; ')}): ${zoomHits[0].text}` });
+      }
+    }
+  }
+
+  // ---- Fault / Error-State / Degraded-UI checks (domain STATES, desktop + mobile) ----
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  // ERR-RAW-LEAK (P1): visible leaks of NaN, undefined, [object Object], JS stack traces, or raw JSON.
+  if (want.has('ERR-RAW-LEAK')) {
+    const leaks = [];
+    const seenEl = new Set();
+    const isCodeExample = (el) => !!el.closest('[data-code-example]');
+    for (const el of document.querySelectorAll('body *')) {
+      if (leaks.length >= 30) break;
+      if (SKIP_TAGS.has(el.tagName) || seenEl.has(el) || !shown(el)) continue;
+      if ((el.tagName === 'PRE' || el.tagName === 'CODE') && isCodeExample(el)) continue;
+      if (el.closest('pre, code') && isCodeExample(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const isCodeBlock = el.tagName === 'PRE' || el.tagName === 'CODE';
+      const ownText = isCodeBlock
+        ? (el.textContent || '')
+        : [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ');
+      if (!ownText || !ownText.trim()) continue;
+      const res = h.detectRawLeaks(ownText);
+      if (res.leaked) {
+        seenEl.add(el);
+        leaks.push({ ...sampleOf(el, r), kinds: res.kinds, text: ownText.trim().replace(/\s+/g, ' ').slice(0, 80) });
+      }
+    }
+    if (leaks.length) {
+      defects.push({
+        id: 'ERR-RAW-LEAK',
+        domain: 'STATES',
+        severity: 'P1',
+        selector: 'error:raw-leak',
+        count: leaks.length,
+        samples: samplesOf(leaks),
+        detail: `Raw runtime/debug value leaked into visible UI: ${leaks.slice(0, 3).map((x) => `${x.selector} [${x.kinds.join(', ')}] "${x.text.slice(0, 40)}"`).join('; ')}`,
+      });
+    }
+  }
+
+  // ERR-STUCK-LOADING (P1): visible loading indicators remain active with no error or empty-state fallback.
+  if (want.has('ERR-STUCK-LOADING')) {
+    const loaders = [];
+    const loaderEls = new Set();
+    const LOADER_SEL = '[aria-busy="true"], [role="progressbar"], [data-loading="true"], .skeleton, .spinner, .loading';
+    for (const el of document.querySelectorAll(LOADER_SEL)) {
+      if (SKIP_TAGS.has(el.tagName) || !shown(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      loaderEls.add(el);
+      loaders.push(sampleOf(el, r));
+    }
+    if (!loaders.length) {
+      for (const el of document.querySelectorAll('body *')) {
+        if (loaders.length >= 20) break;
+        if (SKIP_TAGS.has(el.tagName) || el.children.length > 2 || !shown(el)) continue;
+        const txt = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!txt || txt.length > 60 || !/^(loading|fetching|please wait)\b/i.test(txt)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        loaderEls.add(el);
+        loaders.push(sampleOf(el, r));
+      }
+    }
+    if (loaders.length) {
+      let hasFallback = false;
+      const ERR_SEL = '[role="alert"], [data-error], .error, .error-banner, .error-state';
+      const EMPTY_SEL = '[data-empty], .empty-state';
+      for (const el of document.querySelectorAll(`${ERR_SEL}, ${EMPTY_SEL}`)) {
+        if (loaderEls.has(el) || !shown(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if ((el.textContent || '').trim() || el.querySelector('svg, img, button')) { hasFallback = true; break; }
+      }
+      if (!hasFallback) {
+        for (const el of document.querySelectorAll('body *')) {
+          if (SKIP_TAGS.has(el.tagName) || loaderEls.has(el) || el.children.length > 3 || !shown(el)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const txt = (el.textContent || '').trim().replace(/\s+/g, ' ');
+          if (!txt || txt.length > 240) continue;
+          if (/\b(error|failed|unable|offline|retry|try again|unavailable|no results|no data|nothing to show|empty)\b/i.test(txt)) {
+            hasFallback = true;
+            break;
+          }
+        }
+      }
+      if (!hasFallback) {
+        defects.push({
+          id: 'ERR-STUCK-LOADING',
+          domain: 'STATES',
+          severity: 'P1',
+          selector: 'error:stuck-loading',
+          count: loaders.length,
+          samples: samplesOf(loaders),
+          detail: `Loading indicator remained active with no error or empty-state fallback: ${brief(loaders)}`,
+        });
+      }
+    }
+  }
+
+  // ERR-NO-RECOVERY (P2): visible error banner/alert/fallback lacks recovery control OR is clipped/overlapped by fixed chrome.
+  if (want.has('ERR-NO-RECOVERY')) {
+    const ERR_SEL = '[role="alert"], [data-error], .error-banner, .error-state';
+    const rawContainers = [...document.querySelectorAll(ERR_SEL)].filter((el) => {
+      if (SKIP_TAGS.has(el.tagName) || !shown(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && (el.textContent || '').trim().length > 0;
+    });
+    // Keep outermost error containers so a retry button sibling of [role="alert"] inside .error-state counts.
+    let containers = rawContainers.filter((el) => !rawContainers.some((o) => o !== el && o.contains(el)));
+    if (!containers.length) {
+      const ERR_COPY = /\b(error|failed|unable to|something went wrong|offline|rate limit|too many requests|unavailable|500|429)\b/i;
+      const textHits = [];
+      for (const el of document.querySelectorAll('section, article, main, aside, div, p')) {
+        if (SKIP_TAGS.has(el.tagName) || !shown(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const txt = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!txt || txt.length > 400 || !ERR_COPY.test(txt)) continue;
+        textHits.push(el);
+      }
+      // Keep tightest matching error blocks.
+      containers = textHits.filter((el) => !textHits.some((o) => o !== el && el.contains(o)));
+    }
+    const RECOVERY_RE = /\b(retry|try again|reload|refresh|back|dismiss|close|home|reconnect|reset|clear)\b/i;
+    const issues = [];
+    for (const el of containers) {
+      if (issues.length >= 20) break;
+      const r = el.getBoundingClientRect();
+      const box = boxOf(r);
+      let hasRecovery = false;
+      for (const ctrl of el.querySelectorAll('button, a[href], [role="button"]')) {
+        if (!shown(ctrl)) continue;
+        if (ctrl.disabled || ctrl.getAttribute('aria-disabled') === 'true') continue;
+        const cr = ctrl.getBoundingClientRect();
+        if (cr.width <= 0 || cr.height <= 0) continue;
+        const label = `${ctrl.getAttribute('aria-label') || ''} ${ctrl.textContent || ''}`.trim();
+        if (RECOVERY_RE.test(label) || el.contains(ctrl)) { hasRecovery = true; break; }
+      }
+      const clipped = r.left < -2 || r.right > vw + 2 || r.top < -2 || r.bottom > vh + 2;
+      let overlapChrome = null;
+      for (const f of floatingChrome(el)) {
+        if (h.boxOverlap(box, boxOf(f.r), 4)) {
+          overlapChrome = sampleOf(f.el, f.r).selector;
+          break;
+        }
+      }
+      if (!hasRecovery || clipped || overlapChrome) {
+        const reasons = [];
+        if (!hasRecovery) reasons.push('no visible recovery control');
+        if (clipped) reasons.push(`clipped outside viewport (${Math.round(r.left)},${Math.round(r.top)}..${Math.round(r.right)},${Math.round(r.bottom)} vs ${vw}x${vh})`);
+        if (overlapChrome) reasons.push(`overlapped by fixed chrome ${overlapChrome}`);
+        issues.push({ ...sampleOf(el, r), reason: reasons.join('; ') });
+      }
+    }
+    if (issues.length) {
+      defects.push({
+        id: 'ERR-NO-RECOVERY',
+        domain: 'STATES',
+        severity: 'P2',
+        selector: 'error:no-recovery',
+        count: issues.length,
+        samples: samplesOf(issues),
+        detail: `Error state lacks recovery control or is clipped/obscured: ${issues.slice(0, 3).map((x) => `${x.selector} (${x.reason})`).join('; ')}`,
+      });
+    }
+  }
+
   return { defects };
 }
 
@@ -544,11 +1405,15 @@ export function pageScript(opts) {
 }
 
 /** Run checks on the current page state. @returns {Promise<{defects: object[]}>} */
-export function runPageChecks(page, { checks }) {
-  return page.evaluate(pageScript({ mode: 'checks', checks }));
+export function runPageChecks(page, { checks, ...extra }) {
+  return page.evaluate(pageScript({ mode: 'checks', checks, ...extra }));
 }
 
 export const pageMode = (page, mode, extra = {}) => page.evaluate(pageScript({ mode, ...extra }));
 
 export const CHECKPOINT_CHECKS = ['TYP-CLIP', 'LAY-COLLIDE', 'IA-BURIED-SIBLINGS', 'CX-EMOJI-OVERUSE', 'TYP-WALL-OF-TEXT', 'MAP-MARKER-QUALITY'];
 export const REST_CHECKS = ['LAY-COLLIDE', 'TYP-CLIP', 'LAY-DEADSPACE', 'IA-BURIED-SIBLINGS', 'CX-EMOJI-OVERUSE', 'TYP-WALL-OF-TEXT', 'MAP-MARKER-QUALITY'];
+export const MOBILE_REST_CHECKS = ['MOB-INPUT', 'MOB-VIEWPORT-HEIGHT', 'MOB-HOVERONLY', 'MOB-TOUCH-ACTION', 'MOB-VIEWPORT-ZOOM', 'MOB-KEYBOARD-MEDIA'];
+export const MOBILE_DYNAMIC_CHECKS = ['MOB-VIEWPORT-HEIGHT', 'MOB-KEYBOARD-OCCLUDE', 'MOB-KEYBOARD-COLLAPSE'];
+export const MOBILE_CHECKS = ['MOB-INPUT', 'MOB-VIEWPORT-HEIGHT', 'MOB-KEYBOARD-OCCLUDE', 'MOB-KEYBOARD-COLLAPSE', 'MOB-KEYBOARD-MEDIA', 'MOB-HOVERONLY', 'MOB-TOUCH-ACTION', 'MOB-VIEWPORT-ZOOM'];
+export const FAULT_CHECKS = ['ERR-RAW-LEAK', 'ERR-STUCK-LOADING', 'ERR-NO-RECOVERY'];

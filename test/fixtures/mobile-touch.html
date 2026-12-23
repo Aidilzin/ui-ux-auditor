@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mobile touch gestures fixture</title>
+<style>
+  body { margin: 0; padding: 16px; font: 16px/1.5 system-ui, sans-serif; background: #ffffff; color: #0f172a; }
+  button, .pad { min-height: 48px; min-width: 48px; }
+  .pad { display: block; width: 100%; height: 120px; margin: 16px 0; background: #e2e8f0; touch-action: none; user-select: none; -webkit-user-select: none; box-sizing: border-box; padding: 12px; }
+  #out { font-weight: 600; }
+</style>
+</head>
+<body>
+  <p>Result: <span id="out">idle</span></p>
+  <p>Hover media: <span id="media"></span></p>
+  <button type="button" id="tapme">Tap me</button>
+  <div class="pad" id="hold" role="group" aria-label="Hold pad">Long-press here</div>
+  <div class="pad" id="swipe" role="group" aria-label="Swipe pad">Swipe here</div>
+  <script>
+    const out = document.getElementById('out');
+    const set = (v) => { out.textContent = v; };
+    document.getElementById('media').textContent = matchMedia('(hover: none)').matches ? 'none' : 'hover';
+    // tap: count touch taps (pointer or touch events, first one wins per interaction)
+    let taps = 0;
+    document.getElementById('tapme').addEventListener('click', () => { taps++; set('tapped:' + taps); });
+    // long-press: pointerdown/touchstart arms a timer; releasing before 450ms cancels.
+    const hold = document.getElementById('hold');
+    let holdTimer = null;
+    const armHold = () => { clearTimeout(holdTimer); holdTimer = setTimeout(() => set('longpress'), 450); };
+    const cancelHold = () => clearTimeout(holdTimer);
+    hold.addEventListener('pointerdown', armHold);
+    hold.addEventListener('touchstart', armHold, { passive: true });
+    hold.addEventListener('pointerup', cancelHold); hold.addEventListener('touchend', cancelHold);
+    hold.addEventListener('contextmenu', (e) => e.preventDefault());
+    // swipe: direction from the start/end coordinates of the primary pointer or touch.
+    const sw = document.getElementById('swipe');
+    let start = null;
+    const pt = (e) => (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]) || e;
+    const begin = (e) => { const p = pt(e); start = { x: p.clientX, y: p.clientY }; };
+    const finish = (e) => {
+      if (!start) return;
+      const p = pt(e); const dx = p.clientX - start.x, dy = p.clientY - start.y; start = null;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 30) return;
+      set('swipe:' + (Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up')));
+    };
+    sw.addEventListener('pointerdown', begin); sw.addEventListener('touchstart', begin, { passive: true });
+    sw.addEventListener('pointerup', finish); sw.addEventListener('touchend', finish);
+    // Also measure on the document so a swipe dispatched at the viewport centre (no target) still registers.
+    document.addEventListener('pointerdown', (e) => { if (!sw.contains(e.target)) begin(e); });
+    document.addEventListener('pointerup', (e) => { if (!sw.contains(e.target)) finish(e); });
+  </script>
+</body>
+</html>

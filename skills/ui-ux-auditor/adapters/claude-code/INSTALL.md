@@ -1,7 +1,7 @@
 # Claude Code install
 
 1. **Skill:** copy `ui-ux-auditor/` to `<project>/.claude/skills/ui-ux-auditor/` (project) or `~/.claude/skills/ui-ux-auditor/` (user).
-2. **Dependencies:** `cd <skill> && npm install && npx playwright install chromium`.
+2. **Dependencies:** `cd <skill> && npm install && npx playwright install chromium`. Optional Tier 1 WebKit mobile engine: `npx playwright install webkit` (needed only for `--mobile-engine webkit|both`; degrades gracefully to Chromium if missing). For Tier 3 real Android Chrome (AVD, USB phone, or `scrcpy`), install Android SDK platform-tools (`adb`), open Chrome on the device, and pass `--android` (`--serial <device-id>`) or `--cdp <url>` (sets up `adb reverse` for `localhost` secure context and `adb forward localabstract:chrome_devtools_remote` automatically). On Windows, Playwright WebKit still requires physical/cloud iOS Safari spot-checks for native keyboard scroll inertia, rubber-band momentum, notch/Dynamic Island chrome, and Safari PWA/media quirks.
 3. **Subagents (recommended):** copy `adapters/claude-code/agents/ui-auditor.md` and `ui-verifier.md` to `<project>/.claude/agents/` (or `~/.claude/agents/`). Both are read-only (`disallowedTools: Write, Edit, MultiEdit, NotebookEdit`).
 4. **Hooks (optional, mechanical gates):** merge `adapters/claude-code/settings.hooks.json` into `<project>/.claude/settings.json`. For a user-level install, replace `$CLAUDE_PROJECT_DIR/.claude/skills` with the absolute path to `~/.claude/skills`.
 5. Add `.audit/` to `.gitignore`.

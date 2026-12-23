@@ -26,6 +26,28 @@ export function classifyTarget(rawUrl) {
   return { kind: 'NON-LOCAL', host, reason: 'not a loopback / *.localhost / *.test host' };
 }
 
+/**
+ * Loopback host (the machine itself): localhost, *.localhost, 127.0.0.0/8, ::1, 0.0.0.0, IPv4-mapped loopback.
+ * Narrower than classifyTarget's LOCAL (which also admits *.test and file:), because a phone tunnelled with
+ * `adb reverse` can only reach the host through its own localhost.
+ */
+export function isLoopbackHost(rawHost) {
+  const host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '0.0.0.0' || LOOPBACK_V4.test(host)) return true;
+  const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/);
+  return !!(mapped && parseInt(mapped[1], 16) >> 8 === 127);
+}
+
+/** TCP port of an http(s)/ws(s) URL (explicit, else 80/443). null for file:, unparseable or other schemes. */
+export function targetPort(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return null; }
+  if (u.port) return Number(u.port);
+  if (u.protocol === 'http:' || u.protocol === 'ws:') return 80;
+  if (u.protocol === 'https:' || u.protocol === 'wss:') return 443;
+  return null;
+}
+
 /** Query/fragment parameter names whose values are secrets. Matched as a substring of the name. */
 const SENSITIVE = /(token|secret|passw|pwd|auth|session|sess_?id|cookie|jwt|bearer|signature|^sig$|api[_-]?key|access[_-]?key|private[_-]?key|^key$|^code$|credential|^otp)/i;
 const R = 'REDACTED';

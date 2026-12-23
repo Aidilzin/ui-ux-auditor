@@ -4,9 +4,13 @@
  *
  * Usage:
  *   node scripts/preflight.mjs <url> [--skip-deps] [--allow-non-local] [--audience <general-public|prosumer|technical-specialist>]
+ *                                    [--mobile-engine <chromium|webkit|both>] [--android] [--cdp <url>] [--serial <device-id>]
  *                                                     Start (or resume) an audit session for <url>.
  *                                                     --audience (default general-public) calibrates the CX-* comprehension
  *                                                     findings in score-evidence.mjs; it can be changed on resume.
+ *                                                     --mobile-engine (default chromium) selects chromium, webkit or both;
+ *                                                     persisted in .audit/session.json as mobileEngine. Missing WebKit warns only.
+ *                                                     --android / --cdp <url> / --serial <id> select Tier 3 Android Chrome over CDP.
  *                                                     NON-LOCAL hosts (not loopback / *.localhost / *.test)
  *                                                     get a read-only audit unless --allow-non-local is given
  *                                                     after explicit user consent.
@@ -23,9 +27,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { AUDIENCES, PATHS, SKILL_DIR, auditPath, endSession, exists, projectRoot, readJson, readSession, writeJson, writeSession } from './lib/session.mjs';
+import { AUDIENCES, MOBILE_ENGINES, PATHS, SKILL_DIR, auditPath, endSession, exists, projectRoot, readJson, readSession, writeJson, writeSession } from './lib/session.mjs';
 import { closureProblems } from './lib/diagnosis.mjs';
 import { classifyTarget, redactUrl } from './lib/target.mjs';
+import { MOBILE_VALUE_FLAGS, parseMobileFlags, webkitInstallHint, webkitStatus } from './lib/mobile-runtime.mjs';
+import { cdpEndpoint, checkAndroidDevice, formatBridgeError, verifyCdp } from './lib/android-bridge.mjs';
 
 const log = (m) => console.log(`[preflight] ${m}`);
 
@@ -57,6 +63,16 @@ async function checkDeps() {
     return `Playwright failed to load (${err.message}). Reinstall with:\n  ${fix}`;
   }
   return null;
+}
+
+async function checkWebkit() {
+  const req = createRequire(path.join(SKILL_DIR, 'package.json'));
+  try {
+    const pw = req('playwright');
+    return await webkitStatus(pw);
+  } catch (err) {
+    return { installed: false, executablePath: null, reason: err.message };
+  }
 }
 
 async function checkReachable(url) {
@@ -115,7 +131,7 @@ async function end(force) {
   return 0;
 }
 
-async function start(url, skipDeps, allowNonLocal, audienceArg) {
+async function start(url, skipDeps, allowNonLocal, audienceArg, mobileFlags) {
   log(`Project root: ${projectRoot()}`);
   const target = classifyTarget(url);
   log(`Target: ${target.kind} (${target.host}: ${target.reason})`);
@@ -127,30 +143,93 @@ async function start(url, skipDeps, allowNonLocal, audienceArg) {
         'probe-matrix.mjs skips its RTL mutation and mocked empty/500 states. Pass --allow-non-local to both scripts only after the user explicitly consents.');
     }
   }
+  if (mobileFlags.cdp) {
+    try {
+      cdpEndpoint(mobileFlags.cdp);
+    } catch (err) {
+      console.error(`[preflight] ERROR: ${formatBridgeError(err)}`);
+      return 1;
+    }
+  }
   if (!skipDeps) {
     const depErr = await checkDeps();
     if (depErr) { console.error(`[preflight] ERROR: ${depErr}`); return 1; }
+    if (mobileFlags.android) {
+      const dev = await checkAndroidDevice({ serial: mobileFlags.serial });
+      if (!dev.ok) {
+        console.error(`[preflight] ERROR: ${formatBridgeError(dev.error)}`);
+        return 1;
+      }
+      log(`Android device ready: ${dev.device.serial}${dev.device.model ? ` (${dev.device.model})` : ''}`);
+    } else if (mobileFlags.cdp) {
+      const ep = cdpEndpoint(mobileFlags.cdp);
+      if (!ep.wsUrl) {
+        try {
+          await verifyCdp(ep.httpBase, { retries: 1, hint: ': is Chrome running with --remote-debugging-port, or forwarded via adb?' });
+        } catch (err) {
+          console.error(`[preflight] ERROR: ${formatBridgeError(err)}`);
+          return 1;
+        }
+      }
+    }
   }
   const reach = await checkReachable(url);
   if (reach) { console.error(`[preflight] ERROR: ${redactUrl(url)} is unreachable (${reach}). Start the server first.`); return 1; }
 
   const s = await readSession();
   let audience;
+  let mobileEngine;
   if (s.active) {
     log(`Resuming active session started ${s.data.startedAt} (url: ${redactUrl(s.data.url)}).`);
     audience = audienceArg || s.data.audience || 'general-public';
-    if (s.data.url !== url || s.data.target !== target.kind || !!s.data.allowNonLocal !== allowNonLocal || s.data.audience !== audience) {
-      Object.assign(s.data, { url, target: target.kind, allowNonLocal, audience });
+    mobileEngine = mobileFlags.explicit.mobileEngine
+      ? mobileFlags.mobileEngine
+      : (MOBILE_ENGINES.includes(s.data.mobileEngine) ? s.data.mobileEngine : 'chromium');
+    const next = { url, target: target.kind, allowNonLocal, audience, mobileEngine };
+    let changed = s.data.url !== url || s.data.target !== target.kind || !!s.data.allowNonLocal !== allowNonLocal ||
+      s.data.audience !== audience || s.data.mobileEngine !== mobileEngine;
+    if (mobileFlags.explicit.device) {
+      const prevAndroid = !!s.data.android;
+      const prevCdp = s.data.cdp ?? null;
+      const prevSerial = s.data.serial ?? null;
+      if (prevAndroid !== mobileFlags.android || prevCdp !== mobileFlags.cdp || prevSerial !== mobileFlags.serial) changed = true;
+      delete s.data.android;
+      delete s.data.cdp;
+      delete s.data.serial;
+      if (mobileFlags.android) next.android = true;
+      if (mobileFlags.cdp) next.cdp = mobileFlags.cdp;
+      if (mobileFlags.serial) next.serial = mobileFlags.serial;
+    }
+    if (changed) {
+      Object.assign(s.data, next);
       await writeSession(s.data);
     }
   } else {
     const archived = await archiveStale();
     if (archived) log(`Archived stale ${archived.moved.join(', ')} → ${path.relative(projectRoot(), archived.dest)}`);
     audience = audienceArg || 'general-public';
-    await writeSession({ url, target: target.kind, allowNonLocal, audience, startedAt: new Date().toISOString(), skillDir: SKILL_DIR, sourceEdits: 0 });
+    mobileEngine = mobileFlags.mobileEngine;
+    const sessionDoc = {
+      url, target: target.kind, allowNonLocal, audience, mobileEngine,
+      ...(mobileFlags.android ? { android: true } : {}),
+      ...(mobileFlags.cdp ? { cdp: mobileFlags.cdp } : {}),
+      ...(mobileFlags.serial ? { serial: mobileFlags.serial } : {}),
+      startedAt: new Date().toISOString(), skillDir: SKILL_DIR, sourceEdits: 0,
+    };
+    await writeSession(sessionDoc);
     log(`Started new audit session${s.expired ? ' (previous session had expired)' : ''}.`);
   }
   log(`Audience: ${audience}${audienceArg ? '' : ' (default; pass --audience general-public|prosumer|technical-specialist to change)'}. CX-* comprehension findings are calibrated to it.`);
+  log(`Mobile engine: ${mobileEngine}${mobileFlags.explicit.mobileEngine ? '' : ' (default; pass --mobile-engine chromium|webkit|both to change)'}.`);
+
+  if (mobileEngine === 'webkit' || mobileEngine === 'both') {
+    const wk = await checkWebkit();
+    if (!wk.installed) {
+      log(`WARN: Playwright WebKit is not installed (${wk.reason || 'binary missing'}). probe-matrix.mjs and smoke-spec.mjs will degrade gracefully to Chromium. Install with:\n  ${webkitInstallHint(SKILL_DIR)}`);
+    } else {
+      log(`WebKit ready: ${wk.executablePath}`);
+    }
+  }
 
   await fs.mkdir(PATHS.latest, { recursive: true });
   await fs.access(PATHS.latest, fs.constants.W_OK);
@@ -177,12 +256,18 @@ async function main() {
     console.error(`[preflight] ERROR: --audience must be one of ${AUDIENCES.join(', ')} (got ${JSON.stringify(audience ?? '')}).`);
     return 1;
   }
-  const url = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--audience');
-  if (!url) {
-    console.error('Usage: node scripts/preflight.mjs <url> [--skip-deps] [--allow-non-local] [--audience general-public|prosumer|technical-specialist] | --end [--force]');
+  const mobileFlags = parseMobileFlags(args);
+  if (mobileFlags.error) {
+    console.error(`[preflight] ERROR: ${mobileFlags.error}.`);
     return 1;
   }
-  return start(url, args.includes('--skip-deps'), args.includes('--allow-non-local'), audience);
+  const valueFlags = ['--audience', ...MOBILE_VALUE_FLAGS];
+  const url = args.find((a, i) => !a.startsWith('--') && !valueFlags.includes(args[i - 1]));
+  if (!url) {
+    console.error('Usage: node scripts/preflight.mjs <url> [--skip-deps] [--allow-non-local] [--audience general-public|prosumer|technical-specialist] [--mobile-engine chromium|webkit|both] [--android] [--cdp <url>] [--serial <device-id>] | --end [--force]');
+    return 1;
+  }
+  return start(url, args.includes('--skip-deps'), args.includes('--allow-non-local'), audience, mobileFlags);
 }
 
 main().then((code) => process.exit(code ?? 0), (err) => {

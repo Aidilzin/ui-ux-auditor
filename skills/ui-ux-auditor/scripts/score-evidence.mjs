@@ -21,7 +21,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AUDIENCES, PATHS, exists, projectRoot, readJson, readSession, writeJson } from './lib/session.mjs';
-import { defectKey } from './lib/diagnosis.mjs';
+import { ENGINES, defectKey } from './lib/diagnosis.mjs';
 import { SEV_ORDER, SEV_WEIGHT, computeScore, rescore } from './lib/score.mjs';
 import { perfSeverity } from './lib/page-checks.mjs';
 import { findWaiver, loadWaivers, waiverRationale } from './lib/waivers.mjs';
@@ -95,20 +95,46 @@ export async function main(argv = process.argv.slice(2)) {
   const prevDiag = await readJson(outPath);
   const prevByKey = new Map((prevDiag?.defects || []).map((d) => [defectKey(d), d]));
 
+  const defaultDomain = (id) => {
+    const s = String(id || '');
+    if (s.startsWith('MOB-') || s.startsWith('ERG-')) return 'MOBILE';
+    if (s.startsWith('ERR-')) return 'STATES';
+    return 'LAYOUT';
+  };
+  const viewportContexts = {};
+  const probeEngineSet = new Set(Array.isArray(probe.engines) ? probe.engines.filter((e) => ENGINES.includes(e)) : []);
+  for (const [vp, v] of Object.entries(probe.viewports || {})) {
+    const ctx = v?.context;
+    if (ctx && typeof ctx === 'object' && !Array.isArray(ctx)) {
+      const clean = {};
+      if (ENGINES.includes(ctx.engine)) { clean.engine = ctx.engine; probeEngineSet.add(ctx.engine); }
+      if (typeof ctx.isMobile === 'boolean') clean.isMobile = ctx.isMobile;
+      if (typeof ctx.hasTouch === 'boolean') clean.hasTouch = ctx.hasTouch;
+      if (typeof ctx.deviceScaleFactor === 'number' && ctx.deviceScaleFactor >= 1) clean.deviceScaleFactor = ctx.deviceScaleFactor;
+      if (Number.isInteger(ctx.width) && ctx.width >= 1) clean.width = ctx.width;
+      if (Number.isInteger(ctx.height) && ctx.height >= 1) clean.height = ctx.height;
+      if (typeof ctx.userAgent === 'string') clean.userAgent = ctx.userAgent;
+      if (Object.keys(clean).length) viewportContexts[vp] = clean;
+    }
+  }
+  const probeEngines = [...probeEngineSet];
+
   /** key -> merged finding */
   const merged = new Map();
-  const add = ({ id, domain, severity, weight, location, detail, source, viewport, count, samples }) => {
+  const add = ({ id, domain, severity, weight, location, detail, source, viewport, engine, count, samples }) => {
     const key = `${id}::${location}`;
     const cur = merged.get(key);
     if (cur) {
       cur.severity = worst(cur.severity, severity);
       cur.weight = Math.min(cur.weight, weight);
       if (viewport && !cur.viewports.includes(viewport)) cur.viewports.push(viewport);
+      if (engine && ENGINES.includes(engine) && !cur._engines.includes(engine)) cur._engines.push(engine);
       if (count) cur.count = Math.max(cur.count || 0, count);
       if (!cur.samples && samples?.length) cur.samples = samples.slice(0, 5);
       return;
     }
-    merged.set(key, { id, domain, severity, weight, location, detail, source, viewports: viewport ? [viewport] : [], ...(count ? { count } : {}),
+    const _engines = engine && ENGINES.includes(engine) ? [engine] : [];
+    merged.set(key, { id, domain, severity, weight, location, detail, source, viewports: viewport ? [viewport] : [], _engines, ...(count ? { count } : {}),
       ...(samples?.length ? { samples: samples.slice(0, 5) } : {}) });
   };
 
@@ -140,14 +166,16 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   for (const [vp, v] of Object.entries(probe.viewports || {})) {
+    const vpEngine = ENGINES.includes(v.context?.engine) ? v.context.engine : undefined;
     for (const d of v.defects || []) {
-      add({ id: d.id, domain: d.domain || 'LAYOUT', severity: d.severity, weight: SEV_WEIGHT[d.severity] ?? -2,
-        location: d.selector || d.rule || 'page', detail: d.detail, source: 'probe', viewport: vp, count: d.count,
+      const defEngine = ENGINES.includes(d.engine) ? d.engine : vpEngine;
+      add({ id: d.id, domain: d.domain || defaultDomain(d.id), severity: d.severity, weight: SEV_WEIGHT[d.severity] ?? -2,
+        location: d.selector || d.rule || 'page', detail: d.detail, source: 'probe', viewport: vp, engine: defEngine, count: d.count,
         samples: Array.isArray(d.samples) && typeof d.samples[0] === 'object' ? d.samples : undefined });
     }
     for (const a of v.axeViolations || []) {
       add({ id: `AXE-${a.id}`, domain: 'A11Y', severity: 'P0', weight: -5, location: 'page',
-        detail: `axe-core ${a.id} (${a.impact})`, source: 'probe', viewport: vp, count: a.nodes });
+        detail: `axe-core ${a.id} (${a.impact})`, source: 'probe', viewport: vp, engine: vpEngine, count: a.nodes });
     }
     const c = v.contrast || {};
     if ((c.wcagFail || 0) > 0 || (c.apcaFail || 0) > 0) {
@@ -156,7 +184,7 @@ export async function main(argv = process.argv.slice(2)) {
       add({ id: 'CONTRAST-DUAL', domain: 'A11Y', severity: wcag ? 'P0' : 'P2', weight: wcag ? -5 : -2,
         location: wcag ? 'page' : 'page:apca-only',
         detail: wcag ? 'Text below WCAG 2.2 AA (and possibly APCA) thresholds (see probe.json samples)' : 'APCA-only contrast shortfall; WCAG 2.2 AA passes (see probe.json samples)',
-        source: 'probe', viewport: vp, count: wcag ? c.wcagFail : c.apcaFail });
+        source: 'probe', viewport: vp, engine: vpEngine, count: wcag ? c.wcagFail : c.apcaFail });
     }
     const levelOf = (o) => o.level || (o.occludedPct >= 100 ? 'hidden' : 'partial');
     for (const level of ['hidden', 'partial']) {
@@ -165,11 +193,11 @@ export async function main(argv = process.argv.slice(2)) {
       const hidden = level === 'hidden';
       add({ id: 'FOCUS-OBSCURED', domain: 'A11Y', severity: hidden ? 'P0' : 'P2', weight: hidden ? -5 : -2, location: `focus:${level}`,
         detail: `${hidden ? 'Focused element(s) entirely hidden (WCAG 2.4.11 AA)' : 'Focused element(s) partially covered (WCAG 2.4.12 AAA)'}: ${hits.slice(0, 2).map((o) => `${o.element} ${o.occludedPct}% under ${o.coveredBy || '?'}`).join('; ')}`.slice(0, 300),
-        source: 'probe', viewport: vp, count: hits.length });
+        source: 'probe', viewport: vp, engine: vpEngine, count: hits.length });
     }
     if ((v.pageErrors?.length || 0) > 0) {
       add({ id: 'RUNTIME-ERROR', domain: 'STATES', severity: 'P0', weight: -5, location: 'page',
-        detail: `Uncaught exception(s): ${v.pageErrors[0]}`.slice(0, 200), source: 'probe', viewport: vp, count: v.pageErrors.length });
+        detail: `Uncaught exception(s): ${v.pageErrors[0]}`.slice(0, 200), source: 'probe', viewport: vp, engine: vpEngine, count: v.pageErrors.length });
     }
   }
   for (const [mode, s] of Object.entries(probe.states || {})) {
@@ -179,8 +207,58 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 
+  // Fault-injection scenarios from probe.json (object keyed by scenario id).
+  const faultSummaries = [];
+  if (probe.faults && typeof probe.faults === 'object' && !Array.isArray(probe.faults)) {
+    for (const [fid, f] of Object.entries(probe.faults)) {
+      if (!f || typeof f !== 'object') continue;
+      const fDefs = Array.isArray(f.defects) ? f.defects : [];
+      const fEngine = ENGINES.includes(f.engine) ? f.engine : undefined;
+      for (const d of fDefs) {
+        if (!d?.id) continue;
+        add({ id: d.id, domain: d.domain || 'STATES', severity: d.severity || 'P1', weight: SEV_WEIGHT[d.severity] ?? -3,
+          location: d.selector || `fault:${fid}`, detail: d.detail, source: 'probe', viewport: `fault:${fid}`,
+          engine: ENGINES.includes(d.engine) ? d.engine : fEngine, count: d.count,
+          samples: Array.isArray(d.samples) && typeof d.samples[0] === 'object' ? d.samples : undefined });
+      }
+      faultSummaries.push({
+        id: fid,
+        ...(typeof f.label === 'string' ? { label: f.label } : {}),
+        ...(typeof f.viewport === 'string' ? { viewport: f.viewport } : {}),
+        ...(typeof f.network === 'string' ? { network: f.network } : {}),
+        source: 'probe',
+        defectCount: fDefs.length,
+        ...(f.error ? { error: String(f.error) } : {}),
+      });
+    }
+  }
+
   // Story-flow read-back failures (smoke-spec.mjs --run). Deterministic: they resolve by passing on re-run.
   const storiesRun = await readJson(getArg('--stories-run', path.join(PATHS.latest, 'stories-run.json')));
+  if (Array.isArray(storiesRun?.faults)) {
+    for (const f of storiesRun.faults) {
+      if (!f || typeof f !== 'object') continue;
+      const fid = String(f.id || 'unknown');
+      const fDefs = Array.isArray(f.defects) ? f.defects : [];
+      const fEngine = ENGINES.includes(f.engine) ? f.engine : undefined;
+      for (const d of fDefs) {
+        if (!d?.id) continue;
+        add({ id: d.id, domain: d.domain || 'STATES', severity: d.severity || 'P1', weight: SEV_WEIGHT[d.severity] ?? -3,
+          location: d.selector || `fault:${fid}`, detail: d.detail, source: 'probe', viewport: `fault:${fid}`,
+          engine: ENGINES.includes(d.engine) ? d.engine : fEngine, count: d.count,
+          samples: Array.isArray(d.samples) && typeof d.samples[0] === 'object' ? d.samples : undefined });
+      }
+      faultSummaries.push({
+        id: fid,
+        ...(typeof f.label === 'string' ? { label: f.label } : {}),
+        ...(typeof f.viewport === 'string' ? { viewport: f.viewport } : {}),
+        ...(typeof f.network === 'string' ? { network: f.network } : {}),
+        source: 'stories',
+        defectCount: fDefs.length,
+        ...(f.error ? { error: String(f.error) } : {}),
+      });
+    }
+  }
   for (const s of storiesRun?.stories || []) {
     if (s.failure?.kind === 'readback') {
       add({ id: 'FLOW-READBACK', domain: 'FLOWS', severity: 'P1', weight: -3, location: `story:${s.id}`,
@@ -190,9 +268,10 @@ export async function main(argv = process.argv.slice(2)) {
     // (LAY-SHIFT-ON-TOGGLE, LAY-LOCALE-WRAP). Same id+selector as a resting-page finding merges into it.
     for (const c of s.checks || []) {
       if (!c?.id || !SEV_WEIGHT[c.severity]) continue;
-      add({ id: c.id, domain: c.domain || 'LAYOUT', severity: c.severity, weight: SEV_WEIGHT[c.severity], location: c.selector || `story:${s.id}`,
+      const storyEngine = ENGINES.includes(c.engine) ? c.engine : (ENGINES.includes(s.engine) ? s.engine : undefined);
+      add({ id: c.id, domain: c.domain || defaultDomain(c.id), severity: c.severity, weight: SEV_WEIGHT[c.severity], location: c.selector || `story:${s.id}`,
         detail: `${c.detail}${c.checkpoint ? ` [checkpoint ${c.checkpoint}, ${s.viewport}]` : ''}`.slice(0, 300), source: 'probe',
-        viewport: c.checkpoint ? `checkpoint:${c.checkpoint}` : `story:${s.id}`, count: c.count,
+        viewport: c.checkpoint ? `checkpoint:${c.checkpoint}` : `story:${s.id}`, engine: storyEngine, count: c.count,
         samples: Array.isArray(c.samples) && typeof c.samples[0] === 'object' ? c.samples : undefined });
     }
     const sev = s.perf && typeof s.perf === 'object' ? perfSeverity(s.perf.durationMs) : null;
@@ -224,7 +303,12 @@ export async function main(argv = process.argv.slice(2)) {
   const defects = [];
   for (const e of evidence) {
     if (e.weight >= 0) continue;
+    const seenEngines = e._engines || [];
     const d = { ...e, status: 'OPEN' };
+    delete d._engines;
+    if (seenEngines.length === 1 && (probeEngines.length > 1 || seenEngines[0] !== 'chromium')) {
+      d.engine = seenEngines[0];
+    }
     const prior = prevByKey.get(defectKey(d));
     if (prior) {
       // A1: deterministic findings re-detected stay OPEN unless explicitly DEFERRED with rationale.
@@ -238,7 +322,10 @@ export async function main(argv = process.argv.slice(2)) {
     }
     // Waivers: static findings already marked by static-slop-scan, or any non-P0 finding matching .audit-ignore.json.
     if (d.status === 'OPEN' && d.severity !== 'P0') {
-      const w = d.waivedReason ? { reason: d.waivedReason } : findWaiver(waivers, { id: d.id, severity: d.severity, file: d.source === 'static' ? d.location : null, location: d.location });
+      const w = d.waivedReason ? { reason: d.waivedReason } : findWaiver(waivers, {
+        id: d.id, severity: d.severity, file: d.source === 'static' ? d.location : null, location: d.location,
+        engine: d.engine, viewports: d.viewports,
+      });
       if (w) { d.status = 'DEFERRED'; d.rationale = waiverRationale(w); }
     }
     delete d.waivedReason;
@@ -252,6 +339,12 @@ export async function main(argv = process.argv.slice(2)) {
     sessionStartedAt: session.data?.startedAt ?? null,
     url: probe.url,
     audience,
+    ...(typeof probe.mobileEngine === 'string' ? { mobileEngine: probe.mobileEngine } : {}),
+    ...(probeEngines.length ? { engines: probeEngines } : {}),
+    ...(Object.keys(viewportContexts).length ? { viewportContexts } : {}),
+    ...(probe.secureContext && typeof probe.secureContext === 'object' && !Array.isArray(probe.secureContext)
+      ? { secureContext: probe.secureContext } : {}),
+    ...(faultSummaries.length ? { faults: faultSummaries } : {}),
     inputs: { probe: probePath, static: staticScan ? staticPath : null, critic: critic ? criticPath : null },
     previousCounts: prevDiag?.counts ?? null,
     positiveEvidence: evidence.filter((e) => e.weight >= 0).map((e) => ({ id: e.id, domain: e.domain, weight: e.weight })),
